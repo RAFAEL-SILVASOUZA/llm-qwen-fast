@@ -4,6 +4,59 @@ title Qwen3.8-27B - llama-server (v4)
 
 set "BASE=D:\models\unsloth\Qwen3.8-27B-GGUF"
 
+:: Template de chat alternativo, oferecido no menu TEMPLATE DE CHAT.
+:: %~dp0 ja vem com a barra no fim e expande para caminho absoluto, o
+:: que importa porque o arquivo salvo em history\ roda de outra pasta.
+set "TPLFILE=%~dp0templates\qwen3.8-claude-code.jinja"
+
+:: ---------------------------------------------------------------
+::  TETO DE PENSAMENTO - --reasoning-budget
+::
+::  O reasoning_effort do template e so um empurrao dentro do prompt.
+::  Medido nesta maquina: com xhigh o modelo gastou 25.043 caracteres
+::  pensando e NAO chegou a responder. Nenhum valor de esforco impoe
+::  limite de tokens; o template nao tem como impor.
+::
+::  O --reasoning-budget e o limite duro: ao atingir N tokens de
+::  pensamento o proprio servidor fecha a tag e obriga o modelo a
+::  responder. Vale por request - nao e um total da conversa.
+::
+::  Nao reduz a inteligencia abaixo do teto: o que corta e a cauda em
+::  que o modelo ja estava girando em falso. 8192 e cerca de 4x o
+::  pensamento tipico de uma tarefa dificil no low e ainda bem abaixo
+::  do estouro do xhigh.
+::
+::  0 desliga o pensamento, -1 volta ao ilimitado - o default do build.
+::
+::  A MENSAGEM - --reasoning-budget-message
+::
+::  Nao e uma instrucao entregue ao modelo. O sampler FORCA esses
+::  tokens um a um dentro do proprio pensamento dele, com todos os
+::  outros logits em -inf, e emenda a tag de fechamento em seguida
+::  (common/common.h:291 e common/reasoning-budget.h:25). O modelo
+::  "escreve" aquilo sem escolher e continua a partir dali.
+::
+::  Por isso ela e em primeira pessoa: o que faz a mensagem servir
+::  nao e o significado, e fazer a transicao para a tag parecer
+::  natural na sequencia de tokens. Um "Conclua agora" no imperativo
+::  seria um corpo estranho no meio de um monologo.
+::
+::  Comeca com ponto-espaco de proposito: o corte cai no meio de uma
+::  frase qualquer, e o ponto fecha o fragmento truncado.
+::
+::  Uma linha so. Este argumento NAO passa por string_process_escapes
+::  (common/arg.cpp:864 trata apenas prompt, prefix, suffix,
+::  antiprompt e seq_breakers), entao um \n iria literalmente como
+::  barra-n para dentro do pensamento.
+::
+::  Em ingles porque o modelo pensa em ingles em tarefa tecnica, e
+::  trocar de idioma no ultimo token do pensamento e a forma mais
+::  provavel de fazer a resposta sair no idioma errado. O idioma da
+::  resposta continua vindo do prompt do usuario.
+:: ---------------------------------------------------------------
+set "THINKBUDGET=8192"
+set "THINKMSG=. Considering the limited time, I have to stop thinking here and answer with what I have so far, stating clearly anything that is still uncertain."
+
 :: =====================================================================
 ::  BLOCO A - MEDIDO COM 1 AGENTE, PROMPT DE 59.619 TOKENS, ctx 65536
 ::  (UD-Q4_K_XL, 3090 Ti + 3090)
@@ -82,13 +135,124 @@ echo   [2] Q6_K         ~21 GB   (exige 2 GPUs na pratica)
 echo   [3] Q8_0         ~27 GB   (exige 2 GPUs)
 echo.
 choice /c 123 /n /m "Escolha [1-3]: "
-if errorlevel 3 (set "QUANT=Qwen3.8-27B-Q8_0"       & set "QID=q8"  & goto MENU_VIS)
-if errorlevel 2 (set "QUANT=Qwen3.8-27B-Q6_K"       & set "QID=q6"  & goto MENU_VIS)
-if errorlevel 1 (set "QUANT=Qwen3.8-27B-UD-Q4_K_XL" & set "QID=q4"  & goto MENU_VIS)
+if errorlevel 3 (set "QUANT=Qwen3.8-27B-Q8_0"       & set "QID=q8"  & goto MENU_GPU)
+if errorlevel 2 (set "QUANT=Qwen3.8-27B-Q6_K"       & set "QID=q6"  & goto MENU_GPU)
+if errorlevel 1 (set "QUANT=Qwen3.8-27B-UD-Q4_K_XL" & set "QID=q4"  & goto MENU_GPU)
+
+:: A ORDEM DOS MENUS SEGUE A DEPENDENCIA DAS ESCOLHAS:
+::   modelo -> GPUs -> split -ts -> visao -> agentes -> contexto -> KV
+::   -> MTP -> temperatura -> esforco -> validacao
+:: Quantas placas ha e o que limita visao, contexto, KV e MTP, entao a
+:: escolha de GPU vem ANTES deles. Antes ela ficava por ultimo e voce
+:: escolhia 131k sem saber ainda se teria uma ou duas placas.
+:: Dentro de cada menu as opcoes ficam em ordem crescente (temperatura,
+:: n-max do MTP, esforco), nao em ordem de preferencia.
+
+:MENU_GPU
+cls
+echo Modelo: %QUANT%
+echo.
+echo ===============================
+echo   GPUs
+echo ===============================
+echo   [1] Somente GPU 0 (3090 Ti)  - RECOMENDADO se couber
+echo   [2] Somente GPU 1 (3090)
+echo   [3] Ambas (split por camada) - so quando NAO couber em uma
+echo.
+echo   Medido, prompt 59k: 2 GPUs = 675 tok/s prefill e 23,3 de geracao,
+echo   contra 1066 / 39,3 em uma so - 37%% mais lento.
+echo   Medido, prompt curto e aceite igualado: 20%% mais lento.
+echo   Em qualquer dos dois casos o split soma VRAM, nao velocidade.
+echo.
+echo   -sm row nao funciona nesta build ("does not support split
+echo   buffers"), entao o split por camada e a unica opcao com 2 GPUs.
+echo.
+echo   ALTERNATIVA A 2 AGENTES: em vez de um servidor com -np 2 nas
+echo   duas placas, suba DOIS servidores de 1 agente, um por placa
+echo   (portas 1234 e 1235). Cada agente fica com uma GPU inteira.
+echo   Custa contexto (cabe ~96k a 131k por placa com Q4 + KV q8_0),
+echo   mas cada um roda a ~44 tok/s em vez de ~25.
+echo.
+choice /c 123 /n /m "Escolha [1-3]: "
+
+set "CUDA_VISIBLE_DEVICES="
+set "GPUARGS="
+set "MULTI=0"
+set "TS="
+
+if errorlevel 3 (set "MULTI=1" & goto MENU_TS)
+if errorlevel 2 (set "CUDA_VISIBLE_DEVICES=1" & set "GPUNAME=gpu1" & goto MENU_VIS)
+if errorlevel 1 (set "CUDA_VISIBLE_DEVICES=0" & set "GPUNAME=gpu0" & goto MENU_VIS)
+
+:MENU_TS
+cls
+echo Modelo: %QUANT%   GPU: ambas
+echo.
+echo ===============================
+echo   SPLIT POR CAMADA (-ts)
+echo ===============================
+echo   [1] 1.0,1.0    - metade em cada placa
+echo   [2] 1.05,1.0   - quase meio a meio, sobra um pouco para a GPU 0
+echo   [3] 1.1,0.9    - empurra mais camadas para a GPU 0 (3090 Ti)
+echo   [4] Digitar manualmente
+echo.
+echo   O -ts e uma PROPORCAO, nao uma quantidade: o llama.cpp divide as
+echo   camadas na razao entre os numeros, entao 1.05,1.0 e 21,20 dao o
+echo   mesmo resultado. A ordem segue o indice CUDA - o primeiro valor
+echo   e sempre a GPU 0.
+echo.
+echo   Por que nao deixar 1.0,1.0 fixo: as duas placas tem 24 GB, mas o
+echo   KV, o buffer de compute e o mmproj nao se distribuem igual entre
+echo   elas. Mexer aqui e o ajuste fino de quando uma das duas estoura a
+echo   VRAM por pouco - e qual delas estoura depende da config, por isso
+echo   o valor passou a ser escolhido em vez de ficar cravado no script.
+echo.
+choice /c 1234 /n /m "Escolha [1-4]: "
+if errorlevel 4 goto MENU_TS_MANUAL
+if errorlevel 3 (set "TS=1.1,0.9"  & goto MENU_TS_SET)
+if errorlevel 2 (set "TS=1.05,1.0" & goto MENU_TS_SET)
+if errorlevel 1 (set "TS=1.0,1.0"  & goto MENU_TS_SET)
+
+:MENU_TS_MANUAL
+cls
+echo Modelo: %QUANT%   GPU: ambas
+echo.
+echo ===============================
+echo   SPLIT POR CAMADA - VALOR MANUAL
+echo ===============================
+echo.
+echo   Dois numeros separados por virgula, na ordem GPU0,GPU1.
+echo   Exemplos: 1.2,0.8   ou   1,1   ou   0.9,1.1
+echo.
+set "TSIN="
+set /p "TSIN=Proporcao (ex: 1.05,1.0): "
+
+:: Mesma checagem sem regex do contexto manual: com digitos, ponto e
+:: virgula como delims, o corpo do for so executa se sobrar lixo.
+set "BADTS="
+if not defined TSIN set "BADTS=1"
+if defined TSIN for /f "delims=0123456789.," %%a in ("%TSIN%") do set "BADTS=1"
+:: Sem virgula viraria um -ts de um valor so, e com duas placas visiveis
+:: isso joga tudo na GPU 0.
+if defined TSIN if "%TSIN%"=="%TSIN:,=%" set "BADTS=1"
+if defined BADTS (
+  echo.
+  echo   Valor invalido: use dois numeros separados por virgula.
+  pause
+  goto MENU_TS_MANUAL
+)
+
+set "TS=%TSIN%"
+goto MENU_TS_SET
+
+:MENU_TS_SET
+set "GPUARGS=-sm layer -ts %TS%"
+set "GPUNAME=2gpus ts %TS%"
+goto MENU_VIS
 
 :MENU_VIS
 cls
-echo Modelo: %QUANT%
+echo Modelo: %QUANT%   GPU: %GPUNAME%
 echo.
 echo ===============================
 echo   VISAO (mmproj)
@@ -106,7 +270,7 @@ if errorlevel 1 (set "VIS=0" & set "VISNAME=sem-visao" & goto MENU_AGENTES)
 
 :MENU_AGENTES
 cls
-echo Modelo: %QUANT%   %VISNAME%
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%
 echo.
 echo ===============================
 echo   AGENTES SIMULTANEOS
@@ -130,7 +294,7 @@ if errorlevel 1 (set "NP=1" & set "BATCHARGS=-ub 1024"       & goto MENU_CTX)
 
 :MENU_CTX
 cls
-echo Modelo: %QUANT%   %VISNAME%   Agentes: %NP%
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
 echo.
 echo ===============================
 echo   CONTEXTO (TOTAL, dividido entre os agentes)
@@ -154,7 +318,7 @@ if errorlevel 1 (set "CTX=65536"  & set "CID=64"  & set "CTXMANUAL=0" & goto MEN
 
 :MENU_CTX_MANUAL
 cls
-echo Modelo: %QUANT%   %VISNAME%   Agentes: %NP%
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
 echo.
 echo ===============================
 echo   CONTEXTO - VALOR MANUAL
@@ -229,7 +393,8 @@ goto MENU_KV
 
 :MENU_KV
 cls
-echo Modelo: %QUANT%   %VISNAME%   Agentes: %NP%   Contexto: %CTX%
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
+echo Contexto: %CTX%
 echo.
 echo ===============================
 echo   CACHE KV
@@ -246,17 +411,18 @@ if errorlevel 1 (set "KVARGS=--cache-type-k q8_0 --cache-type-v q8_0" & set "KVN
 
 :MENU_MTP
 cls
-echo Modelo: %QUANT%   %VISNAME%   Agentes: %NP%   Contexto: %CTX%   KV: %KVNAME%
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
+echo Contexto: %CTX%   KV: %KVNAME%
 echo.
 echo ===============================
 echo   MTP (decodificacao especulativa)
 echo ===============================
-echo   [1] Ligado (n-max 2)  - 39,3 tok/s, aceite 53%% (prompt 59k, 1 GPU)
-echo   [2] Ligado (n-max 3)  - empata com n2 em 2 agentes; melhor que n2
-echo                           com 1 agente. Padrao razoavel.
-echo   [3] Ligado (n-max 4)  - 36,8 tok/s, aceite 33%%
-echo   [4] Desligado         - 36,8 tok/s, prefill 9%% mais rapido,
+echo   [1] Desligado         - 36,8 tok/s, prefill 9%% mais rapido,
 echo                           e economiza um KV inteiro de VRAM
+echo   [2] Ligado (n-max 2)  - 39,3 tok/s, aceite 53%% (prompt 59k, 1 GPU)
+echo   [3] Ligado (n-max 3)  - empata com n2 em 2 agentes; melhor que n2
+echo                           com 1 agente. Padrao razoavel.
+echo   [4] Ligado (n-max 4)  - 36,8 tok/s, aceite 33%%
 echo.
 echo   O ganho do MTP depende inteiramente do aceite de draft, e o
 echo   aceite depende da temperatura. Com --temp 1 o aceite fica em
@@ -267,21 +433,22 @@ echo   O custo de VRAM do MTP e o mesmo em n2, n3 ou n4: o segundo
 echo   contexto e criado com o n_ctx inteiro, independente do n-max.
 echo.
 choice /c 1234 /n /m "Escolha [1-4]: "
-if errorlevel 4 (set "MTPARGS="                                          & set "MTPNAME=off" & set "MID=0" & goto MENU_TEMP)
-if errorlevel 3 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 4" & set "MTPNAME=n4" & set "MID=1" & goto MENU_TEMP)
-if errorlevel 2 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 3" & set "MTPNAME=n3" & set "MID=1" & goto MENU_TEMP)
-if errorlevel 1 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 2" & set "MTPNAME=n2" & set "MID=1" & goto MENU_TEMP)
+if errorlevel 4 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 4" & set "MTPNAME=n4"  & set "MID=1" & goto MENU_TEMP)
+if errorlevel 3 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 3" & set "MTPNAME=n3"  & set "MID=1" & goto MENU_TEMP)
+if errorlevel 2 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 2" & set "MTPNAME=n2"  & set "MID=1" & goto MENU_TEMP)
+if errorlevel 1 (set "MTPARGS="                                           & set "MTPNAME=off" & set "MID=0" & goto MENU_TEMP)
 
 :MENU_TEMP
 cls
-echo Modelo: %QUANT%   Agentes: %NP%   Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
+echo Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%
 echo.
 echo ===============================
 echo   TEMPERATURA
 echo ===============================
-echo   [1] 1.0   - recomendacao oficial do Qwen (com top-p 0,95 / top-k 20)
+echo   [1] 0.3   - saida quase deterministica; NAO MEDIDO AINDA
 echo   [2] 0.6   - deve elevar o aceite de draft; NAO MEDIDO AINDA
-echo   [3] 0.3   - saida quase deterministica; NAO MEDIDO AINDA
+echo   [3] 1.0   - recomendacao oficial do Qwen (com top-p 0,95 / top-k 20)
 echo.
 echo   POR QUE ISTO ESTA AQUI: o aceite de draft e a maior variavel de
 echo   desempenho da maquina (0,47 a 0,90 = 31 a 66 tok/s). Temperatura
@@ -300,20 +467,21 @@ echo   Custo: menos diversidade na saida. Para agentes que executam
 echo   tarefas isso costuma ser neutro ou ate positivo.
 echo.
 choice /c 123 /n /m "Escolha [1-3]: "
-if errorlevel 3 (set "TEMPV=0.3" & set "TID=t03" & goto MENU_EFFORT)
+if errorlevel 3 (set "TEMPV=1"   & set "TID=t10" & goto MENU_EFFORT)
 if errorlevel 2 (set "TEMPV=0.6" & set "TID=t06" & goto MENU_EFFORT)
-if errorlevel 1 (set "TEMPV=1"   & set "TID=t10" & goto MENU_EFFORT)
+if errorlevel 1 (set "TEMPV=0.3" & set "TID=t03" & goto MENU_EFFORT)
 
 :MENU_EFFORT
 cls
-echo Modelo: %QUANT%   Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%   Temp: %TEMPV%
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
+echo Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%   Temp: %TEMPV%
 echo.
 echo ===============================
 echo   ESFORCO DE RACIOCINIO (padrao)
 echo ===============================
-echo   [1] medium  - NAO e um meio-termo: neste valor o template do
+echo   [1] low     - unico que pede brevidade de fato
+echo   [2] medium  - NAO e um meio-termo: neste valor o template do
 echo                 modelo nao injeta instrucao nenhuma (string vazia)
-echo   [2] low     - unico que pede brevidade de fato
 echo   [3] xhigh   - NAO recomende como padrao: no teste gastou
 echo                 16.000 tokens pensando e nao chegou a responder
 echo.
@@ -326,6 +494,10 @@ echo     tarefa facil:   low 1.454   medium 1.639   xhigh 1.517  (ruido)
 echo     tarefa dificil: low 3.171 e respondeu; xhigh 25.043 e nao respondeu
 echo   Em tarefa curta o ajuste nao aparece; em tarefa aberta vale 8x.
 echo   E um empurrao, nao um teto: o template nao impoe limite de tokens.
+echo   Quem impoe o teto e o --reasoning-budget %THINKBUDGET% da linha de
+echo   comando: ao chegar nesse numero de tokens de pensamento o servidor
+echo   fecha a tag sozinho e o modelo tem de responder. Por isso o xhigh
+echo   aqui nao trava mais - ele acelera ate o teto e para.
 echo.
 echo   O cliente sobrescreve por request com:
 echo     "chat_template_kwargs": {"reasoning_effort": "xhigh"}
@@ -333,44 +505,66 @@ echo   Tem de ser DENTRO de chat_template_kwargs. Um "reasoning_effort"
 echo   no topo do JSON (estilo OpenAI) este servidor ignora.
 echo.
 choice /c 123 /n /m "Escolha [1-3]: "
-if errorlevel 3 (set "EFFORT=xhigh"  & goto MENU_GPU)
-if errorlevel 2 (set "EFFORT=low"    & goto MENU_GPU)
-if errorlevel 1 (set "EFFORT=medium" & goto MENU_GPU)
+if errorlevel 3 (set "EFFORT=xhigh"  & goto MENU_TEMPLATE)
+if errorlevel 2 (set "EFFORT=medium" & goto MENU_TEMPLATE)
+if errorlevel 1 (set "EFFORT=low"    & goto MENU_TEMPLATE)
 
-:MENU_GPU
+:MENU_TEMPLATE
 cls
-echo Modelo: %QUANT%   Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%   Temp: %TEMPV%   Esforco: %EFFORT%
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
+echo Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%   Temp: %TEMPV%   Esforco: %EFFORT%
 echo.
 echo ===============================
-echo   GPUs
+echo   TEMPLATE DE CHAT
 echo ===============================
-echo   [1] Somente GPU 0 (3090 Ti)  - RECOMENDADO se couber
-echo   [2] Somente GPU 1 (3090)
-echo   [3] Ambas (split por camada) - so quando NAO couber em uma
+echo   [1] do modelo    - o que vem dentro do GGUF ^(padrao^)
+echo   [2] Claude Code  - copia tolerante, em templates\
 echo.
-echo   Medido, prompt 59k: 2 GPUs = 675 tok/s prefill e 23,3 de geracao,
-echo   contra 1066 / 39,3 em uma so - 37%% mais lento.
-echo   Medido, prompt curto e aceite igualado: 20%% mais lento.
-echo   Em qualquer dos dois casos o split soma VRAM, nao velocidade.
+echo   Escolha [2] se o cliente for o Claude Code, ou qualquer proxy
+echo   Anthropic -^> OpenAI. O template do GGUF recusa mensagem "system"
+echo   fora do inicio da conversa:
 echo.
-echo   -sm row nao funciona nesta build ("does not support split
-echo   buffers"), entao o split por camada e a unica opcao com 2 GPUs.
+echo     500 ... raise_exception^('System message must be at the beginning.'^)
+echo     Retrying in 1s - attempt 4/10
 echo.
-echo   ALTERNATIVA A 2 AGENTES: em vez de um servidor com -np 2 nas
-echo   duas placas, suba DOIS servidores de 1 agente, um por placa
-echo   (portas 1234 e 1235). Cada agente fica com uma GPU inteira.
-echo   Custa contexto (cabe ~96k a 131k por placa com Q4 + KV q8_0),
-echo   mas cada um roda a ~44 tok/s em vez de ~25.
+echo   O Claude Code injeta system-reminder no MEIO da conversa a cada
+echo   turno, entao o erro e deterministico e o retry nunca passa: a
+echo   mensagem continua la no request seguinte. Nao ha o que ajustar
+echo   no cliente - quem recusa e o template.
 echo.
-choice /c 123 /n /m "Escolha [1-3]: "
+echo   A copia troca 4 raise_exception por fallback: system fora do
+echo   inicio vira um turno system inline; role e bloco de conteudo
+echo   desconhecidos nao derrubam mais o request. Fora isso e o mesmo
+echo   arquivo - conversa que o original ja aceitava sai token a token
+echo   igual ^(conferido^), entao [2] nao custa nada em qualidade. Os
+echo   raise de tool_call ficaram de proposito: ali um fallback daria
+echo   chamada de ferramenta errada em silencio, pior que um 500.
+echo.
+choice /c 12 /n /m "Escolha [1-2]: "
+if errorlevel 2 goto MENU_TEMPLATE_CC
+set "TPLARGS=" & set "TPLNAME=do-modelo"
+goto VALIDATE
 
-set "CUDA_VISIBLE_DEVICES="
-set "GPUARGS="
-set "MULTI=0"
-
-if errorlevel 3 (set "GPUARGS=-sm layer -ts 1.05,1.0" & set "MULTI=1" & goto VALIDATE)
-if errorlevel 2 (set "CUDA_VISIBLE_DEVICES=1" & goto VALIDATE)
-if errorlevel 1 (set "CUDA_VISIBLE_DEVICES=0" & goto VALIDATE)
+:MENU_TEMPLATE_CC
+if not exist "%TPLFILE%" (
+  cls
+  echo ============================================
+  echo   ATENCAO: template nao encontrado
+  echo ============================================
+  echo.
+  echo   %TPLFILE%
+  echo.
+  echo   O arquivo faz parte do repositorio. Se ele sumiu, da para
+  echo   regerar: pegue o template do GGUF com
+  echo     curl -s http://localhost:1234/props
+  echo   e troque os raise_exception como descrito no cabecalho dele.
+  echo.
+  pause
+  goto MENU_TEMPLATE
+)
+set "TPLARGS=--chat-template-file "%TPLFILE%""
+set "TPLNAME=claude-code"
+goto VALIDATE
 
 :VALIDATE
 :: Bloqueia combinacoes que foram medidas como impossiveis em 1 GPU.
@@ -423,7 +617,7 @@ if not "!WARN!"=="" (
     echo     131k               nao aceita MTP e mmproj juntos
     echo     262k               exige as 2 GPUs
     echo.
-    echo   Config atual: kv !KVNAME! ^| mtp !MTPNAME! ^| !VISNAME! ^| np !NP!
+    echo   Config atual: !GPUNAME! ^| kv !KVNAME! ^| mtp !MTPNAME! ^| !VISNAME! ^| np !NP!
   ) else (
     echo   Medido nesta maquina. Seguir assim provavelmente resulta em
     echo   GGML_ASSERT^(buffer^) failed durante o carregamento.
@@ -471,7 +665,7 @@ set "MMARGS="
 if "%VIS%"=="1" set "MMARGS=--mmproj "%MMPROJ%" --image-min-tokens 1024"
 
 cls
-echo Iniciando %QUANT% ^| ctx %CTX% ^| np %NP% ^| kv %KVNAME% ^| mtp %MTPNAME% ^| temp %TEMPV% ^| %VISNAME% ^| esforco %EFFORT%
+echo Iniciando %QUANT% ^| %GPUNAME% ^| ctx %CTX% ^| np %NP% ^| kv %KVNAME% ^| mtp %MTPNAME% ^| temp %TEMPV% ^| %VISNAME% ^| esforco %EFFORT% ^| teto %THINKBUDGET% ^| tpl %TPLNAME%
 echo.
 echo   No log, confira:
 echo     n_slots = %NP%   e o n_ctx_slot resultante
@@ -506,8 +700,12 @@ set "CMDLINE=%CMDLINE% --alias "%QUANT%""
 set "CMDLINE=%CMDLINE% -c %CTX% -ngl 99 %GPUARGS% %KVARGS% %MTPARGS% --flash-attn on"
 set "CMDLINE=%CMDLINE% %BATCHARGS% -t 8 -tb 8 -np %NP% -n -1 --backend-sampling"
 set "CMDLINE=%CMDLINE% --temp %TEMPV% --top-p 0.95 --top-k 20 --min-p 0 --repeat-penalty 1"
-set "CMDLINE=%CMDLINE% --no-context-shift --reasoning on"
+set "CMDLINE=%CMDLINE% --no-context-shift --reasoning on --reasoning-budget %THINKBUDGET%"
+set "CMDLINE=%CMDLINE% --reasoning-budget-message "%THINKMSG%""
 set "CMDLINE=%CMDLINE% --cache-ram 16384 --jinja --metrics"
+:: --chat-template-file so entra se o menu pediu; sem ele o llama-server
+:: usa o template que vem dentro do GGUF, que e o comportamento antigo.
+if defined TPLARGS set "CMDLINE=%CMDLINE% %TPLARGS%"
 set "CMDLINE=%CMDLINE% --host 0.0.0.0 --port 1234"
 set "CMDLINE=%CMDLINE% --cors-origins "http://192.168.18.223:1234""
 
@@ -523,8 +721,8 @@ set "HISTFILE=%HISTDIR%\%~n0_%STAMP%.bat"
 
  >"%HISTFILE%" echo @echo off
 >>"%HISTFILE%" echo :: Gerado por %~nx0 em %STAMP%
->>"%HISTFILE%" echo :: %QUANT% ^| ctx %CTX% ^| np %NP% ^| kv %KVNAME% ^| mtp %MTPNAME% ^| temp %TEMPV% ^| %VISNAME% ^| esforco %EFFORT%
->>"%HISTFILE%" echo title %QUANT% - %CID%k %KVNAME% np%NP% mtp-%MTPNAME% %TID% %EFFORT%
+>>"%HISTFILE%" echo :: %QUANT% ^| %GPUNAME% ^| ctx %CTX% ^| np %NP% ^| kv %KVNAME% ^| mtp %MTPNAME% ^| temp %TEMPV% ^| %VISNAME% ^| esforco %EFFORT% ^| teto %THINKBUDGET% ^| tpl %TPLNAME%
+>>"%HISTFILE%" echo title %QUANT% - %CID%k %KVNAME% np%NP% mtp-%MTPNAME% %TID% %EFFORT% %GPUNAME%
 >>"%HISTFILE%" echo set "CUDA_VISIBLE_DEVICES=%CUDA_VISIBLE_DEVICES%"
 >>"%HISTFILE%" echo set "LLAMA_ARG_CHAT_TEMPLATE_KWARGS=%LLAMA_ARG_CHAT_TEMPLATE_KWARGS%"
 >>"%HISTFILE%" echo %CMDLINE%

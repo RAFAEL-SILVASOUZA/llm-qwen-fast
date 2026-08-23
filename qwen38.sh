@@ -35,6 +35,60 @@ set -uo pipefail
 BASE="/mnt/d/models/unsloth/Qwen3.8-27B-GGUF"
 LLAMA_SERVER="$HOME/llama.cpp/build/bin/llama-server"
 
+# Template de chat alternativo, oferecido no menu TEMPLATE DE CHAT.
+# Caminho absoluto de proposito: o arquivo salvo em history/ roda de
+# outra pasta e um caminho relativo nao acharia o .jinja de la.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TPLFILE="$SCRIPT_DIR/templates/qwen3.8-claude-code.jinja"
+
+# ---------------------------------------------------------------------
+#  TETO DE PENSAMENTO - --reasoning-budget
+#
+#  O reasoning_effort do template e so um empurrao dentro do prompt.
+#  Medido nesta maquina: com xhigh o modelo gastou 25.043 caracteres
+#  pensando e NAO chegou a responder. Nenhum valor de esforco impoe
+#  limite de tokens; o template nao tem como impor.
+#
+#  O --reasoning-budget e o limite duro: ao atingir N tokens de
+#  pensamento o proprio servidor fecha a tag e obriga o modelo a
+#  responder. Vale por request - nao e um total da conversa.
+#
+#  Nao reduz a inteligencia abaixo do teto: o que corta e a cauda em
+#  que o modelo ja estava girando em falso. 8192 e cerca de 4x o
+#  pensamento tipico de uma tarefa dificil no low e ainda bem abaixo
+#  do estouro do xhigh.
+#
+#  0 desliga o pensamento, -1 volta ao ilimitado - o default do build.
+#
+#  A MENSAGEM - --reasoning-budget-message
+#
+#  Nao e uma instrucao entregue ao modelo. O sampler FORCA esses
+#  tokens um a um dentro do proprio pensamento dele, com todos os
+#  outros logits em -inf, e emenda a tag de fechamento em seguida
+#  (common/common.h:291 e common/reasoning-budget.h:25). O modelo
+#  "escreve" aquilo sem escolher e continua a partir dali.
+#
+#  Por isso ela e em primeira pessoa: o que faz a mensagem servir
+#  nao e o significado, e fazer a transicao para a tag parecer
+#  natural na sequencia de tokens. Um "Conclua agora" no imperativo
+#  seria um corpo estranho no meio de um monologo.
+#
+#  Comeca com ponto-espaco de proposito: o corte cai no meio de uma
+#  frase qualquer, e o ponto fecha o fragmento truncado.
+#
+#  Uma linha so. Este argumento NAO passa por string_process_escapes
+#  (common/arg.cpp:864 trata apenas prompt, prefix, suffix,
+#  antiprompt e seq_breakers), entao um \n iria literalmente como
+#  barra-n para dentro do pensamento.
+#
+#  Em ingles porque o modelo pensa em ingles em tarefa tecnica, e
+#  trocar de idioma no ultimo token do pensamento e a forma mais
+#  provavel de fazer a resposta sair no idioma errado. O idioma da
+#  resposta continua vindo do prompt do usuario.
+# ---------------------------------------------------------------------
+THINKBUDGET=8192
+THINKMSG=". Considering the limited time, I have to stop thinking here and answer with what I have so far, stating clearly anything that is still uncertain."
+
 # ---------------------------------------------------------------------
 #  Indices CUDA das duas placas.
 #
@@ -484,6 +538,10 @@ menu_effort() {
     tarefa dificil: low 3.171 e respondeu; xhigh 25.043 e nao respondeu
   Em tarefa curta o ajuste nao aparece; em tarefa aberta vale 8x.
   E um empurrao, nao um teto: o template nao impoe limite de tokens.
+  Quem impoe o teto e o --reasoning-budget da linha de comando: ao
+  chegar nesse numero de tokens de pensamento o servidor fecha a tag
+  sozinho e o modelo tem de responder. Por isso o xhigh aqui nao
+  trava mais - ele acelera ate o teto e para.
 
   O cliente sobrescreve por request com:
     "chat_template_kwargs": {"reasoning_effort": "xhigh"}
@@ -539,11 +597,72 @@ EOF
       # -ts da a fatia maior para a Ti. A ordem do -ts segue os indices
       # CUDA, entao a proporcao depende de qual placa e a 0.
       if [[ "$GPU_TI" -eq 0 ]]; then
-        GPUARGS=(-sm layer -ts 1.05,1.0)
+        GPUARGS=(-sm layer -ts 1.1,0.9)
       else
-        GPUARGS=(-sm layer -ts 1.0,1.05)
+        GPUARGS=(-sm layer -ts 1.1,0.9)
       fi
       MULTI=1
+      ;;
+  esac
+}
+
+menu_template() {
+  clear
+  echo "Modelo: $QUANT   Contexto: $CTX   KV: $KVNAME   MTP: $MTPNAME   Temp: $TEMPV   Esforco: $EFFORT"
+  echo
+  cat <<'EOF'
+===============================
+  TEMPLATE DE CHAT
+===============================
+  [1] do modelo    - o que vem dentro do GGUF (padrao)
+  [2] Claude Code  - copia tolerante, em templates/
+
+  Escolha [2] se o cliente for o Claude Code, ou qualquer proxy
+  Anthropic -> OpenAI. O template do GGUF recusa mensagem "system"
+  fora do inicio da conversa:
+
+    500 ... raise_exception('System message must be at the beginning.')
+    Retrying in 1s - attempt 4/10
+
+  O Claude Code injeta system-reminder no MEIO da conversa a cada
+  turno, entao o erro e deterministico e o retry nunca passa: a
+  mensagem continua la no request seguinte. Nao ha o que ajustar no
+  cliente - quem recusa e o template.
+
+  A copia troca 4 raise_exception por fallback: system fora do inicio
+  vira um turno system inline; role e bloco de conteudo desconhecidos
+  nao derrubam mais o request. Fora isso e o mesmo arquivo - conversa
+  que o original ja aceitava sai token a token igual (conferido),
+  entao [2] nao custa nada em qualidade. Os raise de tool_call
+  ficaram de proposito: ali um fallback daria chamada de ferramenta
+  errada em silencio, pior que um 500.
+
+EOF
+  ask "Escolha [1-2]: " "12"
+
+  TPLARGS=()
+  case "$CHOICE" in
+    1) TPLNAME="do-modelo" ;;
+    2)
+      if [[ ! -f "$TPLFILE" ]]; then
+        clear
+        echo "============================================"
+        echo "  ATENCAO: template nao encontrado"
+        echo "============================================"
+        echo
+        echo "  $TPLFILE"
+        echo
+        echo "  O arquivo faz parte do repositorio. Se ele sumiu, da para"
+        echo "  regerar: pegue o template do GGUF com"
+        echo "    curl -s http://localhost:1234/props"
+        echo "  e troque os raise_exception como descrito no cabecalho dele."
+        echo
+        read -r -p "Enter para voltar ao menu..."
+        menu_template
+        return
+      fi
+      TPLARGS=(--chat-template-file "$TPLFILE")
+      TPLNAME="claude-code"
       ;;
   esac
 }
@@ -638,6 +757,7 @@ while :; do
   menu_mtp
   menu_effort
   menu_gpu
+  menu_template
   validate && break
 done
 
@@ -669,7 +789,7 @@ if [[ "$VIS" == "1" && ! -f "$MMPROJ" ]]; then
 fi
 
 clear
-echo "Iniciando $QUANT | ctx $CTX | np $NP | kv $KVNAME | mtp $MTPNAME | temp $TEMPV | $VISNAME | esforco $EFFORT"
+echo "Iniciando $QUANT | ctx $CTX | np $NP | kv $KVNAME | mtp $MTPNAME | temp $TEMPV | $VISNAME | esforco $EFFORT | teto $THINKBUDGET | tpl $TPLNAME"
 echo
 echo "  No log, confira:"
 echo "    n_slots = $NP   e o n_ctx_slot resultante"
@@ -715,8 +835,12 @@ ARGS+=("${GPUARGS[@]}" "${KVARGS[@]}" "${MTPARGS[@]}")
 ARGS+=(--flash-attn on)
 ARGS+=("${BATCHARGS[@]}" -t 8 -tb 8 -np "$NP" -n -1)
 ARGS+=(--temp "$TEMPV" --top-p 0.95 --top-k 20 --min-p 0 --repeat-penalty 1)
-ARGS+=(--no-context-shift --reasoning on)
+ARGS+=(--no-context-shift --reasoning on --reasoning-budget "$THINKBUDGET")
+ARGS+=(--reasoning-budget-message "$THINKMSG")
 ARGS+=(--cache-ram 16384 --jinja --metrics)
+# Vazio quando o menu escolheu o template do proprio GGUF - a expansao
+# de um array vazio some da linha, e o comportamento fica o antigo.
+ARGS+=("${TPLARGS[@]}")
 ARGS+=(--host 0.0.0.0 --port "$PORT")
 ARGS+=(--cors-origins "http://192.168.18.223:$PORT")
 
@@ -733,7 +857,7 @@ HISTFILE_OUT="$HISTDIR/$(basename "${BASH_SOURCE[0]}" .sh)_${STAMP}.sh"
 {
   echo '#!/usr/bin/env bash'
   echo "# Gerado por $(basename "${BASH_SOURCE[0]}") em $STAMP"
-  echo "# $QUANT | ctx $CTX | np $NP | kv $KVNAME | mtp $MTPNAME | temp $TEMPV | $VISNAME | esforco $EFFORT"
+  echo "# $QUANT | ctx $CTX | np $NP | kv $KVNAME | mtp $MTPNAME | temp $TEMPV | $VISNAME | esforco $EFFORT | teto $THINKBUDGET | tpl $TPLNAME"
   echo "printf '\\033]0;%s\\007' '$QUANT - ${CID}k $KVNAME np$NP mtp-$MTPNAME $TID $EFFORT'"
   if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
     echo "export CUDA_VISIBLE_DEVICES=$(printf '%q' "$CUDA_VISIBLE_DEVICES")"
