@@ -26,7 +26,13 @@ set "TPLFILE=%~dp0templates\qwen3.8-claude-code.jinja"
 ::  pensamento tipico de uma tarefa dificil no low e ainda bem abaixo
 ::  do estouro do xhigh.
 ::
-::  0 desliga o pensamento, -1 volta ao ilimitado - o default do build.
+::  -1 volta ao ilimitado - o default do build. O 0 tambem "desliga",
+::  mas pelo caminho errado: o template ainda abre o bloco de pensamento
+::  e paga as instrucoes de esforco no prompt, so para o sampler fechar
+::  tudo no primeiro token. Para desligar de verdade e --reasoning off,
+::  que poe enable_thinking=false no template (common/arg.cpp:3580) e faz
+::  o bloco ja sair fechado. Sao mecanismos independentes: nada no codigo
+::  liga o budget ao enable_thinking. E o que o menu PENSAMENTO usa.
 ::
 ::  A MENSAGEM - --reasoning-budget-message
 ::
@@ -53,6 +59,11 @@ set "TPLFILE=%~dp0templates\qwen3.8-claude-code.jinja"
 ::  trocar de idioma no ultimo token do pensamento e a forma mais
 ::  provavel de fazer a resposta sair no idioma errado. O idioma da
 ::  resposta continua vindo do prompt do usuario.
+:: ---------------------------------------------------------------
+::  Este 8192 e apenas o PADRAO: o menu PENSAMENTO reescreve THINKBUDGET
+::  (-1 ilimitado, um teto digitado, ou VAZIO na opcao "Ligado, sem
+::  mexer", em que nenhuma flag de budget entra na linha) e, se o
+::  pensamento for desligado, poe THINKON=0 e nem passa estas duas flags.
 :: ---------------------------------------------------------------
 set "THINKBUDGET=8192"
 set "THINKMSG=. Considering the limited time, I have to stop thinking here and answer with what I have so far, stating clearly anything that is still uncertain."
@@ -141,12 +152,14 @@ if errorlevel 1 (set "QUANT=Qwen3.8-27B-UD-Q4_K_XL" & set "QID=q4"  & goto MENU_
 
 :: A ORDEM DOS MENUS SEGUE A DEPENDENCIA DAS ESCOLHAS:
 ::   modelo -> GPUs -> split -ts -> visao -> agentes -> contexto -> KV
-::   -> MTP -> temperatura -> esforco -> validacao
+::   -> MTP -> cache-ram -> temperatura -> pensamento -> esforco -> validacao
 :: Quantas placas ha e o que limita visao, contexto, KV e MTP, entao a
 :: escolha de GPU vem ANTES deles. Antes ela ficava por ultimo e voce
 :: escolhia 131k sem saber ainda se teria uma ou duas placas.
 :: Dentro de cada menu as opcoes ficam em ordem crescente (temperatura,
 :: n-max do MTP, esforco), nao em ordem de preferencia.
+:: O pensamento vem ANTES do esforco pela mesma razao: desligado ele, o
+:: esforco nao tem o que ajustar e o menu seguinte e pulado.
 
 :MENU_GPU
 cls
@@ -278,17 +291,28 @@ echo ===============================
 echo   [1] 1 agente   - toda a velocidade e todo o contexto para um so
 echo   [2] 2 agentes  - contexto DIVIDIDO por 2, velocidade por agente
 echo                    cai para cerca de metade
+echo   [3] 3 agentes  - contexto DIVIDIDO por 3; NAO MEDIDO
+echo   [4] 4 agentes  - contexto DIVIDIDO por 4; NAO MEDIDO
 echo.
 echo   -c e o orcamento TOTAL de KV, nao por slot. Com 2 agentes e
 echo   -c 262144, cada um recebe 131072. Para 262144 em cada seriam
 echo   necessarios -c 524288, que nao cabe nem com as duas placas.
+echo   Com 4 agentes a divisao e por 4: -c 262144 da 65536 em cada.
 echo.
 echo   Medido: 2 agentes = ~25 tok/s cada, ~50 agregado.
 echo           1 agente  = ~35 a 44 tok/s (depende do aceite de draft).
 echo   O agregado quase nao sobe com 2 agentes. Se os dois nao forem
 echo   usados de verdade ao mesmo tempo, fique com 1.
 echo.
-choice /c 12 /n /m "Escolha [1-2]: "
+echo   3 e 4 agentes NAO foram medidos aqui. Pela mesma razao que derruba
+echo   o 2 (o custo por forward pass e dominado por overhead fixo, ~38 ms,
+echo   que o batching nao amortiza), espere a velocidade POR AGENTE cair
+echo   junto com o numero de slots e o agregado subir pouco. Servem para
+echo   deixar varios clientes conectados sem fila, nao para ir mais rapido.
+echo.
+choice /c 1234 /n /m "Escolha [1-4]: "
+if errorlevel 4 (set "NP=4" & set "BATCHARGS=-b 512 -ub 512" & goto MENU_CTX)
+if errorlevel 3 (set "NP=3" & set "BATCHARGS=-b 512 -ub 512" & goto MENU_CTX)
 if errorlevel 2 (set "NP=2" & set "BATCHARGS=-b 512 -ub 512" & goto MENU_CTX)
 if errorlevel 1 (set "NP=1" & set "BATCHARGS=-ub 1024"       & goto MENU_CTX)
 
@@ -303,10 +327,10 @@ echo   [1]  64K   (65536)
 echo   [2]  96K   (98304)
 echo   [3] 131K  (131072)
 echo   [4] 262K  (262144)  - nativo, exige 2 GPUs
-echo   [5] 400K  (400000)  - so faz sentido com 2 agentes (200k cada)
+echo   [5] 400K  (400000)  - so faz sentido com 2 ou mais agentes
 echo   [6] Digitar manualmente
 echo.
-if "%NP%"=="2" echo   Lembre: com 2 agentes cada um fica com METADE do valor acima.
+if not "%NP%"=="1" echo   Lembre: com %NP% agentes cada um fica com cerca de 1/%NP% do valor acima.
 echo.
 choice /c 123456 /n /m "Escolha [1-6]: "
 if errorlevel 6 goto MENU_CTX_MANUAL
@@ -346,28 +370,34 @@ if "%CTXIN:~0,1%"=="0" if not "%CTXIN%"=="0" (set "CTXIN=%CTXIN:~1%" & goto STRI
 
 set /a "CTXN=%CTXIN%"
 
-:: Com -np 1 o micro-batch e 1024; com -np 2 e 512 mas o contexto ainda
-:: precisa sobrar para os dois slots. O piso de 2048 cobre os dois casos.
-if %CTXN% LSS 2048 (
+:: Com -np 1 o micro-batch e 1024; dai em diante e 512, mas o contexto
+:: ainda precisa sobrar para TODOS os slots - por isso o piso acompanha
+:: o numero de agentes: 2048 com 1 ou 2, 3072 com 3, 4096 com 4.
+set /a "MINCTX=1024*%NP%"
+if %MINCTX% LSS 2048 set "MINCTX=2048"
+if %CTXN% LSS %MINCTX% (
   echo.
-  echo   Minimo 2048.
+  echo   Minimo !MINCTX! com %NP% agente^(s^).
   pause
   goto MENU_CTX_MANUAL
 )
 
-:: Com 2 agentes o llama.cpp arredonda n_ctx para baixo ate ficar
+:: Com mais de um agente o llama.cpp arredonda n_ctx para baixo ate ficar
 :: divisivel por n_seq_max. Avisa aqui para o valor nao surpreender.
-if "%NP%"=="2" (
-  set /a "PORSLOT=%CTXN%/2"
+if not "%NP%"=="1" (
+  set /a "PORSLOT=%CTXN%/%NP%"
   echo.
-  echo   Com 2 agentes isso da cerca de !PORSLOT! tokens por agente.
+  echo   Com %NP% agentes isso da cerca de !PORSLOT! tokens por agente.
   echo   O servidor pode arredondar para baixo - confira a linha
   echo   "n_ctx_slot" no log de carregamento.
   echo.
   pause
 )
 
-if %CTXN% GTR 262144 (
+:: O teto de qualidade e por SLOT: com N agentes o total equivalente e
+:: N*262144. Acima disso e desperdicio de KV, nao ganho de contexto util.
+set /a "CTXMAX=262144*%NP%"
+if %CTXN% GTR %CTXMAX% (
   echo.
   if "%NP%"=="1" (
     echo   %CTXN% passa do contexto nativo do modelo ^(262144^).
@@ -376,8 +406,8 @@ if %CTXN% GTR 262144 (
     choice /c SN /n /m "  Usar mesmo assim? [S/N]: "
     if errorlevel 2 goto MENU_CTX_MANUAL
   ) else (
-    echo   Com 2 agentes o limite por slot continua sendo 262144.
-    echo   Um total acima de 524288 seria desperdicio.
+    echo   Com %NP% agentes o limite por slot continua sendo 262144.
+    echo   Um total acima de !CTXMAX! seria desperdicio.
     echo.
     pause
   )
@@ -433,10 +463,84 @@ echo   O custo de VRAM do MTP e o mesmo em n2, n3 ou n4: o segundo
 echo   contexto e criado com o n_ctx inteiro, independente do n-max.
 echo.
 choice /c 1234 /n /m "Escolha [1-4]: "
-if errorlevel 4 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 4" & set "MTPNAME=n4"  & set "MID=1" & goto MENU_TEMP)
-if errorlevel 3 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 3" & set "MTPNAME=n3"  & set "MID=1" & goto MENU_TEMP)
-if errorlevel 2 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 2" & set "MTPNAME=n2"  & set "MID=1" & goto MENU_TEMP)
-if errorlevel 1 (set "MTPARGS="                                           & set "MTPNAME=off" & set "MID=0" & goto MENU_TEMP)
+if errorlevel 4 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 4" & set "MTPNAME=n4"  & set "MID=1" & goto MENU_RAM)
+if errorlevel 3 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 3" & set "MTPNAME=n3"  & set "MID=1" & goto MENU_RAM)
+if errorlevel 2 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 2" & set "MTPNAME=n2"  & set "MID=1" & goto MENU_RAM)
+if errorlevel 1 (set "MTPARGS="                                           & set "MTPNAME=off" & set "MID=0" & goto MENU_RAM)
+
+:MENU_RAM
+cls
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
+echo Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%
+echo.
+echo ===============================
+echo   CACHE DE PROMPT EM RAM (--cache-ram)
+echo ===============================
+echo   [1] 8192   - default do build
+echo   [2] 16384  - RECOMENDADO (o valor que o script usava)
+echo   [3] 32768  - dobra o cache; so se a RAM de host sobrar
+echo   [4] 0      - desliga o cache de prompt
+echo   [5] Digitar manualmente
+echo.
+echo   O --cache-ram e o teto do PROMPT CACHE em RAM de host: o
+echo   reuso de KV entre requests (KV shifting / context
+echo   checkpoints) guarda os prefixos ja processados aqui, em vez
+echo   de reprocessar o prompt inteiro. NAO e o KV cache - esse e o
+echo   --cache-type-k/v do menu anterior, que vive na VRAM.
+echo.
+echo   Custo: RAM de host, nao VRAM. 16384 = 16 GB de RAM.
+echo   Beneficio: prefixo em comum entre requests (system prompt,
+echo   historico) deixa de ser reprocessado - o prefill cai para o
+echo   sufixo novo. Com contexto grande e agente unico, o ganho
+echo   aparece em toda conversa longa.
+echo.
+echo   0 desliga o cache: cada request reprocessa o prompt inteiro.
+echo   NAO MEDIDO AINDA nesta maquina - so use se a RAM de host
+echo   estiver apertada.
+echo.
+choice /c 12345 /n /m "Escolha [1-5]: "
+if errorlevel 5 goto MENU_RAM_MANUAL
+if errorlevel 4 (set "RAMARGS=--cache-ram 0"     & set "RAMNAME=off"    & set "RAMID=0"    & goto MENU_TEMP)
+if errorlevel 3 (set "RAMARGS=--cache-ram 32768" & set "RAMNAME=32768"  & set "RAMID=32k"  & goto MENU_TEMP)
+if errorlevel 2 (set "RAMARGS=--cache-ram 16384" & set "RAMNAME=16384"  & set "RAMID=16k"  & goto MENU_TEMP)
+if errorlevel 1 (set "RAMARGS=--cache-ram 8192"  & set "RAMNAME=8192"   & set "RAMID=8k"   & goto MENU_TEMP)
+
+:MENU_RAM_MANUAL
+cls
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
+echo Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%
+echo.
+echo ===============================
+echo   CACHE DE PROMPT EM RAM - VALOR MANUAL
+echo ===============================
+echo.
+echo   Teto em MiB de RAM de host. 0 desliga o cache de prompt.
+echo.
+set "RAMIN="
+set /p "RAMIN=Teto em MiB (ex: 24576): "
+
+:: Mesma checagem sem regex do contexto manual: com todos os algarismos
+:: como delims, o corpo do for so executa se sobrar caractere nao-numerico.
+set "BADRAM="
+if not defined RAMIN set "BADRAM=1"
+if defined RAMIN for /f "delims=0123456789" %%a in ("%RAMIN%") do set "BADRAM=1"
+if defined BADRAM (
+  echo.
+  echo   Valor invalido: use apenas digitos.
+  pause
+  goto MENU_RAM_MANUAL
+)
+
+:: Zeros a esquerda saem antes do set /a, senao 0100 seria lido como octal.
+:STRIP_ZERO_RAM
+if "%RAMIN:~0,1%"=="0" if not "%RAMIN%"=="0" (set "RAMIN=%RAMIN:~1%" & goto STRIP_ZERO_RAM)
+
+set /a "RAMN=%RAMIN%"
+set "RAMARGS=--cache-ram %RAMN%"
+set "RAMNAME=%RAMN%"
+set /a "RAMID=%RAMN%/1024"
+if "%RAMN%"=="0" set "RAMID=0"
+goto MENU_TEMP
 
 :MENU_TEMP
 cls
@@ -467,14 +571,135 @@ echo   Custo: menos diversidade na saida. Para agentes que executam
 echo   tarefas isso costuma ser neutro ou ate positivo.
 echo.
 choice /c 123 /n /m "Escolha [1-3]: "
-if errorlevel 3 (set "TEMPV=1"   & set "TID=t10" & goto MENU_EFFORT)
-if errorlevel 2 (set "TEMPV=0.6" & set "TID=t06" & goto MENU_EFFORT)
-if errorlevel 1 (set "TEMPV=0.3" & set "TID=t03" & goto MENU_EFFORT)
+if errorlevel 3 (set "TEMPV=1"   & set "TID=t10" & goto MENU_REASON)
+if errorlevel 2 (set "TEMPV=0.6" & set "TID=t06" & goto MENU_REASON)
+if errorlevel 1 (set "TEMPV=0.3" & set "TID=t03" & goto MENU_REASON)
+
+:MENU_REASON
+cls
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
+echo Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%   Temp: %TEMPV%
+echo.
+echo ===============================
+echo   PENSAMENTO (raciocinio)
+echo ===============================
+echo   [1] Desligado           - --reasoning off
+echo   [2] Ligado, sem mexer   - so --reasoning on; nenhuma flag de
+echo                             budget entra na linha de comando
+echo   [3] Ligado, teto 8192   - RECOMENDADO
+echo   [4] Ligado, sem teto    - --reasoning-budget -1 explicito
+echo   [5] Ligado, teto manual
+echo.
+echo   DESLIGAR E LIMITAR SAO MECANISMOS DIFERENTES:
+echo.
+echo   --reasoning off age no PROMPT. Poe enable_thinking=false nos
+echo   template kwargs ^(common/arg.cpp:3580^) e o template ja emite o
+echo   bloco de pensamento FECHADO e vazio no lugar de abrir um
+echo   ^(qwen3.8-claude-code.jinja:244^). O modelo comeca direto na
+echo   resposta e as instrucoes de esforco nem entram no system.
+echo.
+echo   --reasoning-budget age no SAMPLER. O template abre o bloco
+echo   normalmente, um sampler conta os tokens de pensamento e ao
+echo   estourar o teto forca o fechamento ^(common/sampling.cpp:317^).
+echo.
+echo   Nada no codigo liga um ao outro. Por isso --reasoning-budget 0
+echo   tambem "desligaria", mas pelo caminho torto: pagaria as
+echo   instrucoes de esforco no prompt e abriria um bloco so para
+echo   fecha-lo no primeiro token. Com [1] o script manda --reasoning
+echo   off e nem passa as flags de budget.
+echo.
+echo   [2] LIGADO E SO: manda --reasoning on e nao passa
+echo   --reasoning-budget nenhum, nem mesmo -1. E para quando voce so
+echo   quer o pensamento ligado sem que o script opine sobre teto -
+echo   quem decide passa a ser o default do build. Hoje esse default e
+echo   sem teto, entao na pratica equivale a [4]; a diferenca e que [4]
+echo   crava o -1 na linha e [2] acompanha o build se ele mudar numa
+echo   versao futura. Como nao ha teto, vale o mesmo aviso de [4].
+echo.
+echo   [1] DESLIGADO: o modelo responde direto, sem monologo. Ganha
+echo   latencia de primeira resposta e nao gasta contexto pensando -
+echo   util para tarefas mecanicas, resumo, formatacao, extracao. Custa
+echo   caro em tarefa dificil: foi justamente pensando 3.171 caracteres
+echo   que o low acertou o caso dificil medido aqui. Com [1] o menu de
+echo   esforco e pulado, porque nao ha pensamento para calibrar.
+echo.
+echo   [4] SEM TETO: era o comportamento antigo do script. E o que
+echo   travou no teste com xhigh - 25.043 caracteres pensando e nenhuma
+echo   resposta. So escolha se quiser reproduzir esse cenario.
+echo.
+echo   8192 e cerca de 4x o pensamento tipico de uma tarefa dificil no
+echo   low. O que o teto corta e a cauda em que o modelo ja estava
+echo   girando em falso, nao a parte que resolve o problema.
+echo.
+choice /c 12345 /n /m "Escolha [1-5]: "
+if errorlevel 5 goto MENU_REASON_MANUAL
+if errorlevel 4 (set "THINKON=1" & set "THINKBUDGET=-1"   & set "THINKNAME=sem teto"  & set "RID=binf"  & goto MENU_EFFORT)
+if errorlevel 3 (set "THINKON=1" & set "THINKBUDGET=8192" & set "THINKNAME=teto 8192" & set "RID=b8192" & goto MENU_EFFORT)
+:: THINKBUDGET vazio e o sinal de "nao passe a flag". Tem de ser
+:: limpo aqui porque o topo do script o inicializa em 8192.
+if errorlevel 2 (set "THINKON=1" & set "THINKBUDGET="     & set "THINKNAME=budget do build" & set "RID=bdef" & goto MENU_EFFORT)
+if errorlevel 1 (set "THINKON=0" & set "THINKNAME=off"    & set "RID=nothink" & goto MENU_REASON_OFF)
+
+:MENU_REASON_MANUAL
+cls
+echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
+echo Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%   Temp: %TEMPV%
+echo.
+echo ===============================
+echo   PENSAMENTO - TETO MANUAL
+echo ===============================
+echo.
+echo   Tokens de pensamento por request. Referencia medida aqui:
+echo     tarefa facil   ~1.500 caracteres  (bem menos que 1.000 tokens)
+echo     tarefa dificil  3.171 no low, 25.043 no xhigh
+echo.
+echo   Digite 0 para desligar o pensamento.
+echo.
+set "RBIN="
+set /p "RBIN=Teto em tokens (ex: 4096): "
+
+:: Mesma checagem sem regex do contexto manual: com todos os algarismos
+:: como delims, o corpo do for so executa se sobrar caractere nao-numerico.
+:: Numero negativo cai aqui de proposito - o -1 tem opcao propria no menu.
+set "BADRB="
+if not defined RBIN set "BADRB=1"
+if defined RBIN for /f "delims=0123456789" %%a in ("%RBIN%") do set "BADRB=1"
+if defined BADRB (
+  echo.
+  echo   Valor invalido: use apenas digitos.
+  pause
+  goto MENU_REASON_MANUAL
+)
+
+:: Zeros a esquerda saem antes do set /a, senao 0100 seria lido como octal.
+:STRIP_ZERO_RB
+if "%RBIN:~0,1%"=="0" if not "%RBIN%"=="0" (set "RBIN=%RBIN:~1%" & goto STRIP_ZERO_RB)
+
+set /a "RBN=%RBIN%"
+
+:: Digitar 0 cai no mesmo caminho da opcao [1]: --reasoning off, e nao
+:: --reasoning-budget 0. Ver a explicacao no menu anterior.
+if "%RBN%"=="0" (set "THINKON=0" & set "THINKNAME=off" & set "RID=nothink" & goto MENU_REASON_OFF)
+
+set "THINKON=1"
+set "THINKBUDGET=%RBN%"
+set "THINKNAME=teto %RBN%"
+set "RID=b%RBN%"
+goto MENU_EFFORT
+
+:MENU_REASON_OFF
+:: Sem pensamento o reasoning_effort do template nao tem o que calibrar,
+:: entao o menu de esforco e pulado. EFFORT continua definido porque a
+:: variavel entra no chat_template_kwargs de qualquer jeito; o valor e
+:: irrelevante e low e o mais inofensivo dos tres.
+set "EFFORT=low"
+set "EFFNAME=n/a - pensamento off"
+goto MENU_TEMPLATE
 
 :MENU_EFFORT
 cls
 echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
-echo Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%   Temp: %TEMPV%
+echo Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%   Temp: %TEMPV%   Pensamento: %THINKNAME%
 echo.
 echo ===============================
 echo   ESFORCO DE RACIOCINIO (padrao)
@@ -494,10 +719,22 @@ echo     tarefa facil:   low 1.454   medium 1.639   xhigh 1.517  (ruido)
 echo     tarefa dificil: low 3.171 e respondeu; xhigh 25.043 e nao respondeu
 echo   Em tarefa curta o ajuste nao aparece; em tarefa aberta vale 8x.
 echo   E um empurrao, nao um teto: o template nao impoe limite de tokens.
-echo   Quem impoe o teto e o --reasoning-budget %THINKBUDGET% da linha de
-echo   comando: ao chegar nesse numero de tokens de pensamento o servidor
-echo   fecha a tag sozinho e o modelo tem de responder. Por isso o xhigh
-echo   aqui nao trava mais - ele acelera ate o teto e para.
+echo   Quem impoe o teto e o --reasoning-budget do menu anterior, que
+echo   nesta config esta em: %THINKNAME%.
+:: Sem teto de verdade sao dois casos: o -1 explicito e o budget vazio
+:: da opcao [2], em que a flag nao entra e o build fica com o proprio
+:: default - que hoje tambem e sem teto.
+set "NOCAP=0"
+if "%THINKBUDGET%"=="-1" set "NOCAP=1"
+if not defined THINKBUDGET set "NOCAP=1"
+if "%NOCAP%"=="1" (
+  echo   SEM TETO o xhigh volta a poder travar - foi exatamente assim que
+  echo   ele gastou 25.043 caracteres pensando e nao respondeu.
+) else (
+  echo   Ao chegar nesse numero de tokens de pensamento o servidor fecha a
+  echo   tag sozinho e o modelo tem de responder. Por isso, com teto, o
+  echo   xhigh acelera ate o limite e para em vez de travar.
+)
 echo.
 echo   O cliente sobrescreve por request com:
 echo     "chat_template_kwargs": {"reasoning_effort": "xhigh"}
@@ -505,14 +742,22 @@ echo   Tem de ser DENTRO de chat_template_kwargs. Um "reasoning_effort"
 echo   no topo do JSON (estilo OpenAI) este servidor ignora.
 echo.
 choice /c 123 /n /m "Escolha [1-3]: "
-if errorlevel 3 (set "EFFORT=xhigh"  & goto MENU_TEMPLATE)
-if errorlevel 2 (set "EFFORT=medium" & goto MENU_TEMPLATE)
-if errorlevel 1 (set "EFFORT=low"    & goto MENU_TEMPLATE)
+if errorlevel 3 (set "EFFORT=xhigh"  & goto MENU_EFFORT_SET)
+if errorlevel 2 (set "EFFORT=medium" & goto MENU_EFFORT_SET)
+if errorlevel 1 (set "EFFORT=low"    & goto MENU_EFFORT_SET)
+
+:MENU_EFFORT_SET
+:: EFFNAME e so o rotulo de tela. Ele existe porque com o pensamento
+:: desligado o menu acima nem roda, e mostrar "Esforco: low" ali seria
+:: mentira - nesse caminho o valor vem do MENU_REASON_OFF.
+set "EFFNAME=%EFFORT%"
+goto MENU_TEMPLATE
 
 :MENU_TEMPLATE
 cls
 echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
-echo Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%   Temp: %TEMPV%   Esforco: %EFFORT%
+echo Contexto: %CTX%   KV: %KVNAME%   MTP: %MTPNAME%   Temp: %TEMPV%
+echo Pensamento: %THINKNAME%   Esforco: %EFFNAME%
 echo.
 echo ===============================
 echo   TEMPLATE DE CHAT
@@ -627,23 +872,28 @@ if not "!WARN!"=="" (
   if errorlevel 2 goto MENU_QUANT
 )
 
-:: Aviso separado: 2 agentes so faz sentido se os dois forem usados de
-:: fato. Nao bloqueia nada, so lembra do custo.
-if "%NP%"=="2" (
-  set /a "PORSLOT2=%CTX%/2"
+:: Aviso separado: mais de um agente so faz sentido se todos forem usados
+:: de fato. Nao bloqueia nada, so lembra do custo.
+if not "%NP%"=="1" (
+  set /a "PORSLOT2=%CTX%/%NP%"
   cls
   echo ============================================
-  echo   CONFIRMACAO: 2 AGENTES
+  echo   CONFIRMACAO: %NP% AGENTES
   echo ============================================
   echo.
   echo   Contexto por agente: cerca de !PORSLOT2! tokens
-  echo   Velocidade esperada: ~25 tok/s por agente ^(~50 agregado^)
+  if "%NP%"=="2" (
+    echo   Velocidade esperada: ~25 tok/s por agente ^(~50 agregado^)
+  ) else (
+    echo   Velocidade esperada: nao medida com %NP% agentes - conte com
+    echo   menos que os ~25 tok/s por agente medidos com 2.
+  )
   echo   Com 1 agente seria:  ~35 a 44 tok/s e !CTX! de contexto
   echo.
-  echo   O agregado sobe pouco. Se os dois agentes nao trabalharem
-  echo   ao mesmo tempo de verdade, -np 1 entrega mais.
+  echo   O agregado sobe pouco. Se os agentes nao trabalharem ao mesmo
+  echo   tempo de verdade, -np 1 entrega mais.
   echo.
-  choice /c SN /n /m "Continuar com 2 agentes? [S/N]: "
+  choice /c SN /n /m "Continuar com %NP% agentes? [S/N]: "
   if errorlevel 2 goto MENU_AGENTES
 )
 
@@ -665,7 +915,7 @@ set "MMARGS="
 if "%VIS%"=="1" set "MMARGS=--mmproj "%MMPROJ%" --image-min-tokens 1024"
 
 cls
-echo Iniciando %QUANT% ^| %GPUNAME% ^| ctx %CTX% ^| np %NP% ^| kv %KVNAME% ^| mtp %MTPNAME% ^| temp %TEMPV% ^| %VISNAME% ^| esforco %EFFORT% ^| teto %THINKBUDGET% ^| tpl %TPLNAME%
+echo Iniciando %QUANT% ^| %GPUNAME% ^| ctx %CTX% ^| np %NP% ^| kv %KVNAME% ^| mtp %MTPNAME% ^| ram %RAMNAME% ^| temp %TEMPV% ^| %VISNAME% ^| pensamento %THINKNAME% ^| esforco %EFFNAME% ^| tpl %TPLNAME%
 echo.
 echo   No log, confira:
 echo     n_slots = %NP%   e o n_ctx_slot resultante
@@ -699,10 +949,43 @@ if "%VIS%"=="1" set "CMDLINE=%CMDLINE% --mmproj "%MMPROJ%" --image-min-tokens 10
 set "CMDLINE=%CMDLINE% --alias "%QUANT%""
 set "CMDLINE=%CMDLINE% -c %CTX% -ngl 99 %GPUARGS% %KVARGS% %MTPARGS% --flash-attn on"
 set "CMDLINE=%CMDLINE% %BATCHARGS% -t 8 -tb 8 -np %NP% -n -1 --backend-sampling"
+:: PENALIDADE DE REPETICAO: --repeat-penalty fica em 1 (desligado) de
+:: proposito - a recomendacao oficial da Qwen e presence-penalty, nao
+:: repeat-penalty. O que NAO pode e ficar sem nenhuma das duas, que era
+:: o caso ate 2026-08-28. Sem penalidade alguma a saida degenera.
+::
+:: Medido em 2026-08-28 (temp 0,3, pensamento off, pergunta "liste 40
+:: sinonimos de rapido", contra o servidor na 1234):
+::   sem penalidade      -> a mesma palavra repetida do item 8 ao 40
+::   presence 1.5        -> 39 de 40 itens unicos, mas o vocabulario
+::                          derrapa (chegou a "pigmeu" como sinonimo)
+::   temp 1.0, sem pen.  -> 31 de 40 unicos; melhora, mas ainda repete
+::
+:: Conclusao: a variavel dominante e a penalidade, nao a temperatura.
+:: Por isso 1.0 e nao 1.5, e por isso a correcao entra aqui e nao no
+:: menu de temperatura - subir a temperatura para escapar do loop
+:: derrubaria o aceite de draft do MTP, que e o que mais rende na
+:: maquina. Com presence-penalty da para manter temp 0,3 e o aceite alto.
+:: Alternativa mais cirurgica, se o vocabulario incomodar: trocar por
+:: --dry-multiplier 0.8, que penaliza repeticao de sequencia e nao de
+:: token isolado. Nao medido ainda.
 set "CMDLINE=%CMDLINE% --temp %TEMPV% --top-p 0.95 --top-k 20 --min-p 0 --repeat-penalty 1"
-set "CMDLINE=%CMDLINE% --no-context-shift --reasoning on --reasoning-budget %THINKBUDGET%"
-set "CMDLINE=%CMDLINE% --reasoning-budget-message "%THINKMSG%""
-set "CMDLINE=%CMDLINE% --cache-ram 16384 --jinja --metrics"
+set "CMDLINE=%CMDLINE% --no-context-shift"
+:: Desligado, o pensamento sai pelo prompt (--reasoning off / enable_thinking
+:: false no template) e as flags de budget nao teriam bloco algum para
+:: contar - por isso nem entram. Ligado, o --reasoning on e explicito para
+:: nao depender do 'auto', que decide pelo template.
+if "%THINKON%"=="0" set "CMDLINE=%CMDLINE% --reasoning off"
+if "%THINKON%"=="1" set "CMDLINE=%CMDLINE% --reasoning on"
+:: O budget so entra se o menu escolheu um. Na opcao [2] o THINKBUDGET
+:: fica vazio de proposito e a flag nao aparece na linha - quem decide
+:: o teto passa a ser o default do build, nao este script.
+if "%THINKON%"=="1" if defined THINKBUDGET set "CMDLINE=%CMDLINE% --reasoning-budget %THINKBUDGET%"
+:: A mensagem de corte so faz sentido com teto positivo: com -1, ou sem
+:: budget algum, o corte nunca chega a acontecer e a flag seria peso
+:: morto.
+if "%THINKON%"=="1" if defined THINKBUDGET if not "%THINKBUDGET%"=="-1" set "CMDLINE=%CMDLINE% --reasoning-budget-message "%THINKMSG%""
+set "CMDLINE=%CMDLINE% %RAMARGS% --jinja --metrics"
 :: --chat-template-file so entra se o menu pediu; sem ele o llama-server
 :: usa o template que vem dentro do GGUF, que e o comportamento antigo.
 if defined TPLARGS set "CMDLINE=%CMDLINE% %TPLARGS%"
@@ -721,8 +1004,8 @@ set "HISTFILE=%HISTDIR%\%~n0_%STAMP%.bat"
 
  >"%HISTFILE%" echo @echo off
 >>"%HISTFILE%" echo :: Gerado por %~nx0 em %STAMP%
->>"%HISTFILE%" echo :: %QUANT% ^| %GPUNAME% ^| ctx %CTX% ^| np %NP% ^| kv %KVNAME% ^| mtp %MTPNAME% ^| temp %TEMPV% ^| %VISNAME% ^| esforco %EFFORT% ^| teto %THINKBUDGET% ^| tpl %TPLNAME%
->>"%HISTFILE%" echo title %QUANT% - %CID%k %KVNAME% np%NP% mtp-%MTPNAME% %TID% %EFFORT% %GPUNAME%
+>>"%HISTFILE%" echo :: %QUANT% ^| %GPUNAME% ^| ctx %CTX% ^| np %NP% ^| kv %KVNAME% ^| mtp %MTPNAME% ^| ram %RAMNAME% ^| temp %TEMPV% ^| %VISNAME% ^| pensamento %THINKNAME% ^| esforco %EFFNAME% ^| tpl %TPLNAME%
+>>"%HISTFILE%" echo title %QUANT% - %CID%k %KVNAME% np%NP% mtp-%MTPNAME% %TID% %EFFORT% %RID% %GPUNAME%
 >>"%HISTFILE%" echo set "CUDA_VISIBLE_DEVICES=%CUDA_VISIBLE_DEVICES%"
 >>"%HISTFILE%" echo set "LLAMA_ARG_CHAT_TEMPLATE_KWARGS=%LLAMA_ARG_CHAT_TEMPLATE_KWARGS%"
 >>"%HISTFILE%" echo %CMDLINE%
