@@ -136,18 +136,49 @@ set "THINKMSG=. Considering the limited time, I have to stop thinking here and a
 ::                 (gate introduzido pelo commit 74976e1, build ~b9890)
 :: =====================================================================
 
+:: =====================================================================
+::  DYNAMIC v3 - TROCA DE ARQUIVOS EM 02/09/2026
+::
+::  Em 19/08/2026 a unsloth republicou TODOS os quants UD-* com o
+::  Dynamic v3 e APAGOU do repositorio os quants simples (Q6_K, Q5_K_M,
+::  Q5_K_S, UD-IQ2_M). O que isso mudou aqui:
+::
+::    [1] UD-Q4_K_XL  - mesmo nome de pasta, arquivo trocado pelo v3.
+::                      Encolheu de 17.923.394.624 para 17.559.178.144
+::                      bytes. O v2 antigo ficou como .gguf.v2-old na
+::                      mesma pasta ate a primeira carga do novo.
+::    [2] Q6_K        - nao existe mais no repo. Substituido pelo
+::                      UD-Q6_K_XL (25.299.061.664 bytes), o topo da
+::                      familia Q6 no v3. Sao ~2,2 GiB a mais que o
+::                      Q6_K antigo - continua exigindo as 2 placas.
+::    [3] Q8_0        - intocado pelo v3 (o refresh so mexeu nos UD-*).
+::                      Ja era a build de 14/08 com o chat template
+::                      Unsloth embutido; sha256 confere com o repo.
+::
+::  O MTP SOBREVIVEU NOS DOIS ARQUIVOS NOVOS. A discussion #74 fala em
+::  remocao do modulo MTP, mas isso valeu para os IQ pequenos. Conferido
+::  tensor a tensor nos GGUFs baixados: 866 tensores, blk.64.nextn.*
+::  presentes e qwen35.nextn_predict_layers=1 nos dois. O menu MTP
+::  (--spec-type draft-mtp) continua funcionando sem arquivo separado -
+::  o MTP/mtp-Qwen3.8-27B-Q4_0.gguf do repo NAO e necessario aqui.
+::
+::  Os numeros do BLOCO A e do BLOCO B foram medidos ANTES da troca,
+::  com os arquivos v2 e com o Q6_K simples. As proporcoes devem valer,
+::  mas qualquer medicao nova nao e comparavel linha a linha com elas.
+:: =====================================================================
+
 :MENU_QUANT
 cls
 echo ===============================
 echo   MODELO
 echo ===============================
-echo   [1] UD-Q4_K_XL   ~17 GB   (unico que roda bem em 1 GPU, e 7%% mais rapido)
-echo   [2] Q6_K         ~21 GB   (exige 2 GPUs na pratica)
+echo   [1] UD-Q4_K_XL   ~16 GB   (unico que roda bem em 1 GPU, e 7%% mais rapido)
+echo   [2] UD-Q6_K_XL   ~24 GB   (exige 2 GPUs na pratica)
 echo   [3] Q8_0         ~27 GB   (exige 2 GPUs)
 echo.
 choice /c 123 /n /m "Escolha [1-3]: "
 if errorlevel 3 (set "QUANT=Qwen3.8-27B-Q8_0"       & set "QID=q8"  & goto MENU_GPU)
-if errorlevel 2 (set "QUANT=Qwen3.8-27B-Q6_K"       & set "QID=q6"  & goto MENU_GPU)
+if errorlevel 2 (set "QUANT=Qwen3.8-27B-UD-Q6_K_XL" & set "QID=q6"  & goto MENU_GPU)
 if errorlevel 1 (set "QUANT=Qwen3.8-27B-UD-Q4_K_XL" & set "QID=q4"  & goto MENU_GPU)
 
 :: A ORDEM DOS MENUS SEGUE A DEPENDENCIA DAS ESCOLHAS:
@@ -161,6 +192,26 @@ if errorlevel 1 (set "QUANT=Qwen3.8-27B-UD-Q4_K_XL" & set "QID=q4"  & goto MENU_
 :: O pensamento vem ANTES do esforco pela mesma razao: desligado ele, o
 :: esforco nao tem o que ajustar e o menu seguinte e pulado.
 
+:: Medido, prompt 59k: 2 GPUs = 675 tok/s prefill e 23,3 de geracao,
+:: contra 1066 / 39,3 em uma so - 37% mais lento. Com prompt curto e
+:: aceite igualado, 20%. Nos dois casos o split soma VRAM, nao velocidade.
+::
+:: -sm row nao funciona nesta build ("does not support split buffers").
+::
+:: -sm tensor FUNCIONA e da +43% de geracao (28,6 -> 40,8 tok/s em
+:: llama-bench; 77,6 tok/s com MTP n5 no servidor). NAO esta no menu:
+:: em 2026-09-03 ele derrubou a maquina duas vezes em 6 horas. O all-reduce
+:: por camada faz as duas placas variarem corrente em fase ~3.000x/s, e o
+:: caminho de 12 V desta maquina nao aguenta o di/dt. Nao e limite de
+:: potencia - caiu com as placas capadas em 250 W, 486 W somados, sem um
+:: unico flag de protecao. Ver logs-energia\ e diagnostico-energia.ps1.
+:: Reavaliar se o cabeamento for refeito (sem rabicho, sem adaptador).
+::
+:: ALTERNATIVA A 2 AGENTES: em vez de um servidor com -np 2 nas duas
+:: placas, suba DOIS servidores de 1 agente, um por placa (portas 1234 e
+:: 1235). Cada agente fica com uma GPU inteira. Custa contexto (~96k a
+:: 131k por placa com Q4 + KV q8_0), mas roda a ~44 tok/s em vez de ~25.
+
 :MENU_GPU
 cls
 echo Modelo: %QUANT%
@@ -172,19 +223,7 @@ echo   [1] Somente GPU 0 (3090 Ti)  - RECOMENDADO se couber
 echo   [2] Somente GPU 1 (3090)
 echo   [3] Ambas (split por camada) - so quando NAO couber em uma
 echo.
-echo   Medido, prompt 59k: 2 GPUs = 675 tok/s prefill e 23,3 de geracao,
-echo   contra 1066 / 39,3 em uma so - 37%% mais lento.
-echo   Medido, prompt curto e aceite igualado: 20%% mais lento.
-echo   Em qualquer dos dois casos o split soma VRAM, nao velocidade.
-echo.
-echo   -sm row nao funciona nesta build ("does not support split
-echo   buffers"), entao o split por camada e a unica opcao com 2 GPUs.
-echo.
-echo   ALTERNATIVA A 2 AGENTES: em vez de um servidor com -np 2 nas
-echo   duas placas, suba DOIS servidores de 1 agente, um por placa
-echo   (portas 1234 e 1235). Cada agente fica com uma GPU inteira.
-echo   Custa contexto (cabe ~96k a 131k por placa com Q4 + KV q8_0),
-echo   mas cada um roda a ~44 tok/s em vez de ~25.
+echo   2 GPUs somam VRAM, nao velocidade: 20 a 37%% mais lento.
 echo.
 choice /c 123 /n /m "Escolha [1-3]: "
 
@@ -196,6 +235,16 @@ set "TS="
 if errorlevel 3 (set "MULTI=1" & goto MENU_TS)
 if errorlevel 2 (set "CUDA_VISIBLE_DEVICES=1" & set "GPUNAME=gpu1" & goto MENU_VIS)
 if errorlevel 1 (set "CUDA_VISIBLE_DEVICES=0" & set "GPUNAME=gpu0" & goto MENU_VIS)
+
+:: O -ts e uma PROPORCAO, nao uma quantidade: o llama.cpp divide as
+:: camadas na razao entre os numeros, entao 1.05,1.0 e 21,20 dao o mesmo
+:: resultado. A ordem segue o indice CUDA - o primeiro valor e a GPU 0.
+::
+:: Por que nao deixar 1.0,1.0 fixo: as duas placas tem 24 GB, mas o KV, o
+:: buffer de compute e o mmproj nao se distribuem igual entre elas. Mexer
+:: aqui e o ajuste fino de quando uma das duas estoura a VRAM por pouco -
+:: e qual delas estoura depende da config, por isso o valor e escolhido
+:: em vez de ficar cravado no script.
 
 :MENU_TS
 cls
@@ -209,16 +258,7 @@ echo   [2] 1.05,1.0   - quase meio a meio, sobra um pouco para a GPU 0
 echo   [3] 1.1,0.9    - empurra mais camadas para a GPU 0 (3090 Ti)
 echo   [4] Digitar manualmente
 echo.
-echo   O -ts e uma PROPORCAO, nao uma quantidade: o llama.cpp divide as
-echo   camadas na razao entre os numeros, entao 1.05,1.0 e 21,20 dao o
-echo   mesmo resultado. A ordem segue o indice CUDA - o primeiro valor
-echo   e sempre a GPU 0.
-echo.
-echo   Por que nao deixar 1.0,1.0 fixo: as duas placas tem 24 GB, mas o
-echo   KV, o buffer de compute e o mmproj nao se distribuem igual entre
-echo   elas. Mexer aqui e o ajuste fino de quando uma das duas estoura a
-echo   VRAM por pouco - e qual delas estoura depende da config, por isso
-echo   o valor passou a ser escolhido em vez de ficar cravado no script.
+echo   Proporcao, nao quantidade. Primeiro valor = GPU 0.
 echo.
 choice /c 1234 /n /m "Escolha [1-4]: "
 if errorlevel 4 goto MENU_TS_MANUAL
@@ -263,6 +303,10 @@ set "GPUARGS=-sm layer -ts %TS%"
 set "GPUNAME=2gpus ts %TS%"
 goto MENU_VIS
 
+:: Alem da VRAM, carregar o mmproj desliga o reaproveitamento de cache por
+:: deslocamento (server-context.cpp:3227 poe can_cache_reuse = false
+:: quando ha mtmd).
+
 :MENU_VIS
 cls
 echo Modelo: %QUANT%   GPU: %GPUNAME%
@@ -273,13 +317,22 @@ echo ===============================
 echo   [1] Nao carregar  - libera ~1,5 GB, permite 131k em 1 GPU
 echo   [2] Carregar      - necessario para imagens
 echo.
-echo   Alem da VRAM, carregar o mmproj desliga o reaproveitamento de
-echo   cache por deslocamento (server-context.cpp:3227 poe
-echo   can_cache_reuse = false quando ha mtmd).
-echo.
 choice /c 12 /n /m "Escolha [1-2]: "
 if errorlevel 2 (set "VIS=1" & set "VISNAME=com-visao" & goto MENU_AGENTES)
 if errorlevel 1 (set "VIS=0" & set "VISNAME=sem-visao" & goto MENU_AGENTES)
+
+:: -c e o orcamento TOTAL de KV, nao por slot. Com 2 agentes e -c 262144,
+:: cada um recebe 131072. Para 262144 em cada seriam necessarios
+:: -c 524288, que nao cabe nem com as duas placas.
+::
+:: O agregado quase nao sobe com 2 agentes. Se os dois nao forem usados de
+:: verdade ao mesmo tempo, fique com 1.
+::
+:: 3 e 4 agentes NAO foram medidos aqui. Pela mesma razao que derruba o 2
+:: (o custo por forward pass e dominado por overhead fixo, ~38 ms, que o
+:: batching nao amortiza), espere a velocidade POR AGENTE cair junto com o
+:: numero de slots e o agregado subir pouco. Servem para deixar varios
+:: clientes conectados sem fila, nao para ir mais rapido.
 
 :MENU_AGENTES
 cls
@@ -294,21 +347,8 @@ echo                    cai para cerca de metade
 echo   [3] 3 agentes  - contexto DIVIDIDO por 3; NAO MEDIDO
 echo   [4] 4 agentes  - contexto DIVIDIDO por 4; NAO MEDIDO
 echo.
-echo   -c e o orcamento TOTAL de KV, nao por slot. Com 2 agentes e
-echo   -c 262144, cada um recebe 131072. Para 262144 em cada seriam
-echo   necessarios -c 524288, que nao cabe nem com as duas placas.
-echo   Com 4 agentes a divisao e por 4: -c 262144 da 65536 em cada.
-echo.
-echo   Medido: 2 agentes = ~25 tok/s cada, ~50 agregado.
-echo           1 agente  = ~35 a 44 tok/s (depende do aceite de draft).
-echo   O agregado quase nao sobe com 2 agentes. Se os dois nao forem
-echo   usados de verdade ao mesmo tempo, fique com 1.
-echo.
-echo   3 e 4 agentes NAO foram medidos aqui. Pela mesma razao que derruba
-echo   o 2 (o custo por forward pass e dominado por overhead fixo, ~38 ms,
-echo   que o batching nao amortiza), espere a velocidade POR AGENTE cair
-echo   junto com o numero de slots e o agregado subir pouco. Servem para
-echo   deixar varios clientes conectados sem fila, nao para ir mais rapido.
+echo   -c e o orcamento TOTAL de KV, nao por slot.
+echo   Medido: 1 agente ~35-44 tok/s; 2 agentes ~25 cada (~50 agregado).
 echo.
 choice /c 1234 /n /m "Escolha [1-4]: "
 if errorlevel 4 (set "NP=4" & set "BATCHARGS=-b 512 -ub 512" & goto MENU_CTX)
@@ -421,6 +461,9 @@ set /a "CID=%CTXN%/1024"
 set "CTXMANUAL=1"
 goto MENU_KV
 
+:: Perder 6% com q8_0 e muito melhor do que perder 20 a 37% caindo para o
+:: split de 2 GPUs.
+
 :MENU_KV
 cls
 echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
@@ -432,12 +475,21 @@ echo ===============================
 echo   [1] Q8_0   - metade da VRAM, custa ~6%% de geracao
 echo   [2] F16    - geracao mais rapida, so cabe ate 64k
 echo.
-echo   Perder 6%% com q8_0 e muito melhor do que perder 20 a 37%%
-echo   caindo para o split de 2 GPUs.
-echo.
 choice /c 12 /n /m "Escolha [1-2]: "
 if errorlevel 2 (set "KVARGS="                                       & set "KVNAME=f16"  & set "KID=f16" & goto MENU_MTP)
 if errorlevel 1 (set "KVARGS=--cache-type-k q8_0 --cache-type-v q8_0" & set "KVNAME=q8_0" & set "KID=q8"  & goto MENU_MTP)
+
+:: O ganho do MTP depende inteiramente do aceite de draft, e o aceite
+:: depende da temperatura. Com --temp 1 o aceite fica em 0,47-0,53 e o MTP
+:: rende pouco. Veja o menu de temperatura.
+::
+:: n-max 6 trava este build - nao usar. O custo de VRAM e o mesmo em n2,
+:: n3 ou n4: o segundo contexto e criado com o n_ctx inteiro, independente
+:: do n-max.
+::
+:: Com -sm tensor (fora do menu, ver MENU_GPU) o otimo era n5 a 77,6 tok/s
+:: e o aceite subia para 0,80-0,88 em uso real. Em -sm layer o aceite
+:: medido ficou em 0,53 com n4.
 
 :MENU_MTP
 cls
@@ -454,19 +506,27 @@ echo   [3] Ligado (n-max 3)  - empata com n2 em 2 agentes; melhor que n2
 echo                           com 1 agente. Padrao razoavel.
 echo   [4] Ligado (n-max 4)  - 36,8 tok/s, aceite 33%%
 echo.
-echo   O ganho do MTP depende inteiramente do aceite de draft, e o
-echo   aceite depende da temperatura. Com --temp 1 o aceite fica em
-echo   0,47-0,53 e o MTP rende pouco. Veja o menu de temperatura.
-echo   Se faltar VRAM, esta e a primeira coisa a desligar.
-echo   n-max 6 trava este build - nao usar.
-echo   O custo de VRAM do MTP e o mesmo em n2, n3 ou n4: o segundo
-echo   contexto e criado com o n_ctx inteiro, independente do n-max.
+echo   O ganho depende do aceite de draft, que cai com temperatura alta.
+echo   Se faltar VRAM, e a primeira coisa a desligar.
 echo.
 choice /c 1234 /n /m "Escolha [1-4]: "
 if errorlevel 4 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 4" & set "MTPNAME=n4"  & set "MID=1" & goto MENU_RAM)
 if errorlevel 3 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 3" & set "MTPNAME=n3"  & set "MID=1" & goto MENU_RAM)
 if errorlevel 2 (set "MTPARGS=--spec-type draft-mtp --spec-draft-n-max 2" & set "MTPNAME=n2"  & set "MID=1" & goto MENU_RAM)
 if errorlevel 1 (set "MTPARGS="                                           & set "MTPNAME=off" & set "MID=0" & goto MENU_RAM)
+
+:: O --cache-ram e o teto do PROMPT CACHE em RAM de host: o reuso de KV
+:: entre requests (KV shifting / context checkpoints) guarda os prefixos ja
+:: processados aqui, em vez de reprocessar o prompt inteiro. NAO e o KV
+:: cache - esse e o --cache-type-k/v do menu anterior, que vive na VRAM.
+::
+:: Custo: RAM de host, nao VRAM. 16384 = 16 GB de RAM.
+:: Beneficio: prefixo em comum entre requests (system prompt, historico)
+:: deixa de ser reprocessado - o prefill cai para o sufixo novo. Com
+:: contexto grande e agente unico, o ganho aparece em toda conversa longa.
+::
+:: 0 desliga o cache: cada request reprocessa o prompt inteiro. NAO MEDIDO
+:: AINDA nesta maquina - so use se a RAM de host estiver apertada.
 
 :MENU_RAM
 cls
@@ -482,21 +542,7 @@ echo   [3] 32768  - dobra o cache; so se a RAM de host sobrar
 echo   [4] 0      - desliga o cache de prompt
 echo   [5] Digitar manualmente
 echo.
-echo   O --cache-ram e o teto do PROMPT CACHE em RAM de host: o
-echo   reuso de KV entre requests (KV shifting / context
-echo   checkpoints) guarda os prefixos ja processados aqui, em vez
-echo   de reprocessar o prompt inteiro. NAO e o KV cache - esse e o
-echo   --cache-type-k/v do menu anterior, que vive na VRAM.
-echo.
-echo   Custo: RAM de host, nao VRAM. 16384 = 16 GB de RAM.
-echo   Beneficio: prefixo em comum entre requests (system prompt,
-echo   historico) deixa de ser reprocessado - o prefill cai para o
-echo   sufixo novo. Com contexto grande e agente unico, o ganho
-echo   aparece em toda conversa longa.
-echo.
-echo   0 desliga o cache: cada request reprocessa o prompt inteiro.
-echo   NAO MEDIDO AINDA nesta maquina - so use se a RAM de host
-echo   estiver apertada.
+echo   Teto em MiB de RAM de host (nao VRAM). 16384 = 16 GB.
 echo.
 choice /c 12345 /n /m "Escolha [1-5]: "
 if errorlevel 5 goto MENU_RAM_MANUAL
@@ -542,6 +588,22 @@ set /a "RAMID=%RAMN%/1024"
 if "%RAMN%"=="0" set "RAMID=0"
 goto MENU_TEMP
 
+:: POR QUE ISTO ESTA AQUI: o aceite de draft e a maior variavel de
+:: desempenho da maquina (0,47 a 0,90 = 31 a 66 tok/s). Temperatura alta
+:: espalha a distribuicao do modelo-alvo, o rascunho do MTP coincide
+:: menos, e o aceite cai.
+::
+:: HIPOTESE A TESTAR: com temp 0,6 o aceite subiria para ~0,65-0,70, o
+:: mean len iria de 2,4 para ~3,0 e a geracao ganharia ~25%. Isso seria
+:: mais do que TODAS as outras flags juntas.
+::
+:: Como validar: mesma pergunta, dois valores de temperatura, comparando a
+:: linha "draft acceptance" no log. Descarte as 3 primeiras requisicoes
+:: (espere "graphs reused" passar de 150).
+::
+:: Custo: menos diversidade na saida. Para agentes que executam tarefas
+:: isso costuma ser neutro ou ate positivo.
+
 :MENU_TEMP
 cls
 echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
@@ -554,26 +616,50 @@ echo   [1] 0.3   - saida quase deterministica; NAO MEDIDO AINDA
 echo   [2] 0.6   - deve elevar o aceite de draft; NAO MEDIDO AINDA
 echo   [3] 1.0   - recomendacao oficial do Qwen (com top-p 0,95 / top-k 20)
 echo.
-echo   POR QUE ISTO ESTA AQUI: o aceite de draft e a maior variavel de
-echo   desempenho da maquina (0,47 a 0,90 = 31 a 66 tok/s). Temperatura
-echo   alta espalha a distribuicao do modelo-alvo, o rascunho do MTP
-echo   coincide menos, e o aceite cai.
-echo.
-echo   HIPOTESE A TESTAR: com temp 0,6 o aceite subiria para ~0,65-0,70,
-echo   o mean len iria de 2,4 para ~3,0 e a geracao ganharia ~25%%.
-echo   Isso seria mais do que TODAS as outras flags juntas.
-echo.
-echo   Como validar: mesma pergunta, dois valores de temperatura,
-echo   comparando a linha "draft acceptance" no log. Descarte as 3
-echo   primeiras requisicoes (espere "graphs reused" passar de 150).
-echo.
-echo   Custo: menos diversidade na saida. Para agentes que executam
-echo   tarefas isso costuma ser neutro ou ate positivo.
+echo   Temperatura baixa eleva o aceite de draft do MTP - a maior
+echo   variavel de desempenho desta maquina.
 echo.
 choice /c 123 /n /m "Escolha [1-3]: "
 if errorlevel 3 (set "TEMPV=1"   & set "TID=t10" & goto MENU_REASON)
 if errorlevel 2 (set "TEMPV=0.6" & set "TID=t06" & goto MENU_REASON)
 if errorlevel 1 (set "TEMPV=0.3" & set "TID=t03" & goto MENU_REASON)
+
+:: DESLIGAR E LIMITAR SAO MECANISMOS DIFERENTES:
+::
+:: --reasoning off age no PROMPT. Poe enable_thinking=false nos template
+:: kwargs (common/arg.cpp:3580) e o template ja emite o bloco de
+:: pensamento FECHADO e vazio no lugar de abrir um
+:: (qwen3.8-claude-code.jinja:244). O modelo comeca direto na resposta e
+:: as instrucoes de esforco nem entram no system.
+::
+:: --reasoning-budget age no SAMPLER. O template abre o bloco normalmente,
+:: um sampler conta os tokens de pensamento e ao estourar o teto forca o
+:: fechamento (common/sampling.cpp:317).
+::
+:: Nada no codigo liga um ao outro. Por isso --reasoning-budget 0 tambem
+:: "desligaria", mas pelo caminho torto: pagaria as instrucoes de esforco
+:: no prompt e abriria um bloco so para fecha-lo no primeiro token. Com
+:: [1] o script manda --reasoning off e nem passa as flags de budget.
+::
+:: [2] LIGADO E SO: manda --reasoning on e nao passa --reasoning-budget
+:: nenhum, nem mesmo -1. E para quando voce so quer o pensamento ligado
+:: sem que o script opine sobre teto - quem decide passa a ser o default
+:: do build. Hoje esse default e sem teto, entao na pratica equivale a
+:: [4]; a diferenca e que [4] crava o -1 na linha e [2] acompanha o build
+:: se ele mudar numa versao futura.
+::
+:: [1] DESLIGADO: o modelo responde direto, sem monologo. Ganha latencia
+:: de primeira resposta e nao gasta contexto pensando - util para tarefas
+:: mecanicas, resumo, formatacao, extracao. Custa caro em tarefa dificil:
+:: foi justamente pensando 3.171 caracteres que o low acertou o caso
+:: dificil medido aqui. Com [1] o menu de esforco e pulado.
+::
+:: [4] SEM TETO: era o comportamento antigo do script. E o que travou no
+:: teste com xhigh - 25.043 caracteres pensando e nenhuma resposta.
+::
+:: 8192 e cerca de 4x o pensamento tipico de uma tarefa dificil no low. O
+:: que o teto corta e a cauda em que o modelo ja estava girando em falso,
+:: nao a parte que resolve o problema.
 
 :MENU_REASON
 cls
@@ -590,46 +676,8 @@ echo   [3] Ligado, teto 8192   - RECOMENDADO
 echo   [4] Ligado, sem teto    - --reasoning-budget -1 explicito
 echo   [5] Ligado, teto manual
 echo.
-echo   DESLIGAR E LIMITAR SAO MECANISMOS DIFERENTES:
-echo.
-echo   --reasoning off age no PROMPT. Poe enable_thinking=false nos
-echo   template kwargs ^(common/arg.cpp:3580^) e o template ja emite o
-echo   bloco de pensamento FECHADO e vazio no lugar de abrir um
-echo   ^(qwen3.8-claude-code.jinja:244^). O modelo comeca direto na
-echo   resposta e as instrucoes de esforco nem entram no system.
-echo.
-echo   --reasoning-budget age no SAMPLER. O template abre o bloco
-echo   normalmente, um sampler conta os tokens de pensamento e ao
-echo   estourar o teto forca o fechamento ^(common/sampling.cpp:317^).
-echo.
-echo   Nada no codigo liga um ao outro. Por isso --reasoning-budget 0
-echo   tambem "desligaria", mas pelo caminho torto: pagaria as
-echo   instrucoes de esforco no prompt e abriria um bloco so para
-echo   fecha-lo no primeiro token. Com [1] o script manda --reasoning
-echo   off e nem passa as flags de budget.
-echo.
-echo   [2] LIGADO E SO: manda --reasoning on e nao passa
-echo   --reasoning-budget nenhum, nem mesmo -1. E para quando voce so
-echo   quer o pensamento ligado sem que o script opine sobre teto -
-echo   quem decide passa a ser o default do build. Hoje esse default e
-echo   sem teto, entao na pratica equivale a [4]; a diferenca e que [4]
-echo   crava o -1 na linha e [2] acompanha o build se ele mudar numa
-echo   versao futura. Como nao ha teto, vale o mesmo aviso de [4].
-echo.
-echo   [1] DESLIGADO: o modelo responde direto, sem monologo. Ganha
-echo   latencia de primeira resposta e nao gasta contexto pensando -
-echo   util para tarefas mecanicas, resumo, formatacao, extracao. Custa
-echo   caro em tarefa dificil: foi justamente pensando 3.171 caracteres
-echo   que o low acertou o caso dificil medido aqui. Com [1] o menu de
-echo   esforco e pulado, porque nao ha pensamento para calibrar.
-echo.
-echo   [4] SEM TETO: era o comportamento antigo do script. E o que
-echo   travou no teste com xhigh - 25.043 caracteres pensando e nenhuma
-echo   resposta. So escolha se quiser reproduzir esse cenario.
-echo.
-echo   8192 e cerca de 4x o pensamento tipico de uma tarefa dificil no
-echo   low. O que o teto corta e a cauda em que o modelo ja estava
-echo   girando em falso, nao a parte que resolve o problema.
+echo   8192 e ~4x o pensamento tipico de uma tarefa dificil. Sem teto,
+echo   o xhigh ja travou aqui: 25.043 caracteres e nenhuma resposta.
 echo.
 choice /c 12345 /n /m "Escolha [1-5]: "
 if errorlevel 5 goto MENU_REASON_MANUAL
@@ -696,6 +744,26 @@ set "EFFORT=low"
 set "EFFNAME=n/a - pensamento off"
 goto MENU_TEMPLATE
 
+:: A escala real e: low (freia) / medium (silencio) / xhigh (acelera).
+:: "high" o template remapeia silenciosamente para xhigh, e a ausencia do
+:: parametro tambem cai em xhigh.
+::
+:: Medido nesta maquina (caracteres de pensamento):
+::   tarefa facil:   low 1.454   medium 1.639   xhigh 1.517  (ruido)
+::   tarefa dificil: low 3.171 e respondeu; xhigh 25.043 e nao respondeu
+:: Em tarefa curta o ajuste nao aparece; em tarefa aberta vale 8x.
+:: E um empurrao, nao um teto: o template nao impoe limite de tokens. Quem
+:: impoe o teto e o --reasoning-budget do menu anterior.
+::
+:: Com teto, ao chegar no numero de tokens o servidor fecha a tag sozinho
+:: e o modelo tem de responder - por isso o xhigh acelera ate o limite e
+:: para em vez de travar.
+::
+:: O cliente sobrescreve por request com:
+::   "chat_template_kwargs": {"reasoning_effort": "xhigh"}
+:: Tem de ser DENTRO de chat_template_kwargs. Um "reasoning_effort" no
+:: topo do JSON (estilo OpenAI) este servidor ignora.
+
 :MENU_EFFORT
 cls
 echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
@@ -710,36 +778,15 @@ echo                 modelo nao injeta instrucao nenhuma (string vazia)
 echo   [3] xhigh   - NAO recomende como padrao: no teste gastou
 echo                 16.000 tokens pensando e nao chegou a responder
 echo.
-echo   A escala real e: low (freia) / medium (silencio) / xhigh (acelera).
-echo   "high" o template remapeia silenciosamente para xhigh, e a ausencia
-echo   do parametro tambem cai em xhigh.
-echo.
-echo   Medido nesta maquina (caracteres de pensamento):
-echo     tarefa facil:   low 1.454   medium 1.639   xhigh 1.517  (ruido)
-echo     tarefa dificil: low 3.171 e respondeu; xhigh 25.043 e nao respondeu
-echo   Em tarefa curta o ajuste nao aparece; em tarefa aberta vale 8x.
-echo   E um empurrao, nao um teto: o template nao impoe limite de tokens.
-echo   Quem impoe o teto e o --reasoning-budget do menu anterior, que
-echo   nesta config esta em: %THINKNAME%.
+echo   Escala real: low (freia) / medium (silencio) / xhigh (acelera).
+echo   Teto atual, vindo do menu anterior: %THINKNAME%.
 :: Sem teto de verdade sao dois casos: o -1 explicito e o budget vazio
 :: da opcao [2], em que a flag nao entra e o build fica com o proprio
 :: default - que hoje tambem e sem teto.
 set "NOCAP=0"
 if "%THINKBUDGET%"=="-1" set "NOCAP=1"
 if not defined THINKBUDGET set "NOCAP=1"
-if "%NOCAP%"=="1" (
-  echo   SEM TETO o xhigh volta a poder travar - foi exatamente assim que
-  echo   ele gastou 25.043 caracteres pensando e nao respondeu.
-) else (
-  echo   Ao chegar nesse numero de tokens de pensamento o servidor fecha a
-  echo   tag sozinho e o modelo tem de responder. Por isso, com teto, o
-  echo   xhigh acelera ate o limite e para em vez de travar.
-)
-echo.
-echo   O cliente sobrescreve por request com:
-echo     "chat_template_kwargs": {"reasoning_effort": "xhigh"}
-echo   Tem de ser DENTRO de chat_template_kwargs. Um "reasoning_effort"
-echo   no topo do JSON (estilo OpenAI) este servidor ignora.
+if "%NOCAP%"=="1" echo   SEM TETO o xhigh pode travar sem responder.
 echo.
 choice /c 123 /n /m "Escolha [1-3]: "
 if errorlevel 3 (set "EFFORT=xhigh"  & goto MENU_EFFORT_SET)
@@ -753,6 +800,22 @@ if errorlevel 1 (set "EFFORT=low"    & goto MENU_EFFORT_SET)
 set "EFFNAME=%EFFORT%"
 goto MENU_TEMPLATE
 
+:: O template do GGUF recusa mensagem "system" fora do inicio da conversa:
+::   500 ... raise_exception('System message must be at the beginning.')
+::   Retrying in 1s - attempt 4/10
+:: O Claude Code injeta system-reminder no MEIO da conversa a cada turno,
+:: entao o erro e deterministico e o retry nunca passa: a mensagem
+:: continua la no request seguinte. Nao ha o que ajustar no cliente - quem
+:: recusa e o template.
+::
+:: A copia troca 4 raise_exception por fallback: system fora do inicio
+:: vira um turno system inline; role e bloco de conteudo desconhecidos nao
+:: derrubam mais o request. Fora isso e o mesmo arquivo - conversa que o
+:: original ja aceitava sai token a token igual (conferido), entao [2] nao
+:: custa nada em qualidade. Os raise de tool_call ficaram de proposito:
+:: ali um fallback daria chamada de ferramenta errada em silencio, pior
+:: que um 500.
+
 :MENU_TEMPLATE
 cls
 echo Modelo: %QUANT%   GPU: %GPUNAME%   Visao: %VISNAME%   Agentes: %NP%
@@ -765,25 +828,8 @@ echo ===============================
 echo   [1] do modelo    - o que vem dentro do GGUF ^(padrao^)
 echo   [2] Claude Code  - copia tolerante, em templates\
 echo.
-echo   Escolha [2] se o cliente for o Claude Code, ou qualquer proxy
-echo   Anthropic -^> OpenAI. O template do GGUF recusa mensagem "system"
-echo   fora do inicio da conversa:
-echo.
-echo     500 ... raise_exception^('System message must be at the beginning.'^)
-echo     Retrying in 1s - attempt 4/10
-echo.
-echo   O Claude Code injeta system-reminder no MEIO da conversa a cada
-echo   turno, entao o erro e deterministico e o retry nunca passa: a
-echo   mensagem continua la no request seguinte. Nao ha o que ajustar
-echo   no cliente - quem recusa e o template.
-echo.
-echo   A copia troca 4 raise_exception por fallback: system fora do
-echo   inicio vira um turno system inline; role e bloco de conteudo
-echo   desconhecidos nao derrubam mais o request. Fora isso e o mesmo
-echo   arquivo - conversa que o original ja aceitava sai token a token
-echo   igual ^(conferido^), entao [2] nao custa nada em qualidade. Os
-echo   raise de tool_call ficaram de proposito: ali um fallback daria
-echo   chamada de ferramenta errada em silencio, pior que um 500.
+echo   [2] se o cliente for Claude Code ou proxy Anthropic -^> OpenAI:
+echo   o template do GGUF da 500 em "system" no meio da conversa.
 echo.
 choice /c 12 /n /m "Escolha [1-2]: "
 if errorlevel 2 goto MENU_TEMPLATE_CC
@@ -885,13 +931,9 @@ if not "%NP%"=="1" (
   if "%NP%"=="2" (
     echo   Velocidade esperada: ~25 tok/s por agente ^(~50 agregado^)
   ) else (
-    echo   Velocidade esperada: nao medida com %NP% agentes - conte com
-    echo   menos que os ~25 tok/s por agente medidos com 2.
+    echo   Velocidade esperada: nao medida com %NP% agentes.
   )
   echo   Com 1 agente seria:  ~35 a 44 tok/s e !CTX! de contexto
-  echo.
-  echo   O agregado sobe pouco. Se os agentes nao trabalharem ao mesmo
-  echo   tempo de verdade, -np 1 entrega mais.
   echo.
   choice /c SN /n /m "Continuar com %NP% agentes? [S/N]: "
   if errorlevel 2 goto MENU_AGENTES
